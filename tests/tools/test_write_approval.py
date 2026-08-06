@@ -195,6 +195,84 @@ def test_handle_approval_off(hermes_home):
 
 
 # ---------------------------------------------------------------------------
+# Numbered approval targets (e.g. `/skills approve 1,3,5`)
+# ---------------------------------------------------------------------------
+
+
+def _stage_skills(count: int):
+    """Stage `count` pending skill writes; returns their ids in creation order."""
+    from tools import write_approval as wa
+    ids = []
+    for i in range(count):
+        rec = wa.stage_write(
+            "skills",
+            {"action": "create", "name": f"skill-{i}", "category": "devops",
+             "content": f"---\nname: skill-{i}\ndescription: d\n---\nbody\n"},
+            summary=f"create skill-{i}", origin="background_review",
+        )
+        ids.append(rec["id"])
+    return ids
+
+
+def test_pending_list_numbers_entries(hermes_home):
+    from hermes_cli.write_approval_commands import _fmt_pending_list
+    from tools import write_approval as wa
+    ids = _stage_skills(3)
+    out = _fmt_pending_list("skills")
+    for i, pid in enumerate(ids, start=1):
+        assert f"{i}. {pid}" in out
+
+
+def test_approve_by_number_batch(hermes_home):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+    ids = _stage_skills(4)
+    out = handle_pending_subcommand(wa.SKILLS, ["approve", "1,3"])
+    assert "Approved 2" in out
+    assert wa.pending_count("skills") == 2
+    # Numbers shift after deletion: the two remaining are the old #2 and #4.
+    out2 = handle_pending_subcommand(wa.SKILLS, ["approve", "1,2"])
+    assert "Approved 2" in out2
+    assert wa.pending_count("skills") == 0
+
+
+def test_approve_by_id_still_works(hermes_home):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+    ids = _stage_skills(2)
+    out = handle_pending_subcommand(wa.SKILLS, ["approve", ids[1]])
+    assert "Approved 1" in out
+    assert wa.pending_count("skills") == 1
+
+
+def test_approve_number_out_of_range_reports(hermes_home):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+    _stage_skills(2)
+    out = handle_pending_subcommand(wa.SKILLS, ["approve", "5"])
+    assert "no pending" in out
+    assert wa.pending_count("skills") == 2
+
+
+def test_reject_by_numbers(hermes_home):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+    _stage_skills(3)
+    out = handle_pending_subcommand(wa.SKILLS, ["reject", "2"])
+    assert "Rejected 1" in out
+    assert wa.pending_count("skills") == 2
+
+
+def test_diff_by_number(hermes_home):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import write_approval as wa
+    ids = _stage_skills(2)
+    out = handle_pending_subcommand(wa.SKILLS, ["diff", "1"])
+    assert ids[0] in out
+    assert "skill-0" in out
+
+
+# ---------------------------------------------------------------------------
 # Inline (interactive CLI) approval path — regression for the bug where the
 # per-thread approval callback was never passed to prompt_dangerous_approval,
 # so every gated foreground memory write was silently denied.

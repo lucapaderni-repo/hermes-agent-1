@@ -35,16 +35,59 @@ def _fmt_pending_list(subsystem: str) -> str:
     if not records:
         return f"No pending {subsystem} writes."
     lines = [f"Pending {subsystem} writes ({len(records)}):"]
-    for r in records:
+    for i, r in enumerate(records, start=1):
         origin = r.get("origin", "foreground")
         tag = " [auto]" if origin == "background_review" else ""
-        lines.append(f"  {r['id']}{tag}  {r.get('summary', '')}")
-    where = "/{s} approve <id>".format(s=subsystem)
+        lines.append(f"  {i}. {r['id']}{tag}  {r.get('summary', '')}")
     lines.append("")
-    lines.append(f"Apply: {where}   Reject: /{subsystem} reject <id>")
+    lines.append("Numbers refer to the list above; ids also work.")
+    lines.append(f"Apply: /{subsystem} approve <n|id|all>   Reject: /{subsystem} reject <n|id|all>")
     if subsystem == wa.SKILLS:
-        lines.append("Review full diff: /skills diff <id>")
+        lines.append("Review full diff: /skills diff <n|id>")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Number/id resolution
+# ---------------------------------------------------------------------------
+
+def _pending_records(subsystem: str):
+    """Canonical pending order — created_at ascending (wa.list_pending)."""
+    return wa.list_pending(subsystem)
+
+
+def _resolve_targets(subsystem: str, rest: List[str]):
+    """Resolve `approve|reject <targets>` where targets are 1-based numbers,
+    8-char ids, 'all', or comma/space-separated mixtures (e.g. '1,3,5').
+
+    Returns (records, errors_text). The numbering matches the list shown by
+    ``/skills pending`` and the gate notification (1 = oldest).
+    """
+    if not rest:
+        return None, f"Usage: /{subsystem} approve|reject <n|id|all>  (e.g. '1,3,5')"
+    raw = rest[0].strip()
+    if raw.lower() == "all":
+        return list(_pending_records(subsystem)), ""
+    records = _pending_records(subsystem)
+    by_id = {r["id"]: r for r in records}
+    tokens = [t for t in raw.replace(",", " ").split() if t]
+    targets: List[dict] = []
+    errors: List[str] = []
+    for tok in tokens:
+        if tok.isdigit():
+            idx = int(tok) - 1
+            if 0 <= idx < len(records):
+                targets.append(records[idx])
+            else:
+                errors.append(f"no pending {subsystem} write numbered {tok}")
+        elif tok in by_id:
+            targets.append(by_id[tok])
+        else:
+            errors.append(f"unknown {subsystem} write '{tok}'")
+    if not targets:
+        return None, ("; ".join(errors) if errors
+                      else f"No pending {subsystem} writes.")
+    return targets, ("; ".join(errors) if errors else "")
 
 
 # ---------------------------------------------------------------------------
@@ -100,27 +143,16 @@ def handle_pending_subcommand(
 
 
 def _resolve_one(subsystem: str, rest: List[str]):
+    """Back-compat single-target resolver (kept for external callers)."""
     if not rest:
         return None, f"Usage: /{subsystem} approve|reject <id>  (or 'all')"
     return rest[0], None
 
 
 def _approve(subsystem: str, rest: List[str], memory_store) -> str:
-    target, err = _resolve_one(subsystem, rest)
-    if err or target is None:
-        return err or f"Usage: /{subsystem} approve <id>"
-
-    records = wa.list_pending(subsystem)
-    if not records:
-        return f"No pending {subsystem} writes."
-
-    if target.lower() == "all":
-        targets = list(records)
-    else:
-        rec = wa.get_pending(subsystem, target)
-        if not rec:
-            return f"No pending {subsystem} write with id '{target}'."
-        targets = [rec]
+    targets, err = _resolve_targets(subsystem, rest)
+    if err and not targets:
+        return err or f"Usage: /{subsystem} approve <n|id|all>"
 
     applied, failed = 0, []
     for rec in targets:
@@ -132,6 +164,8 @@ def _approve(subsystem: str, rest: List[str], memory_store) -> str:
             failed.append(f"{rec['id']}: {msg}")
 
     out = [f"Approved {applied} {subsystem} write(s)."]
+    if err:
+        out.append(f"Skipped: {err}")
     if failed:
         out.append("Failed:")
         out.extend(f"  {f}" for f in failed)
@@ -156,26 +190,26 @@ def _apply_one(subsystem: str, rec, memory_store):
 
 
 def _reject(subsystem: str, rest: List[str]) -> str:
-    target, err = _resolve_one(subsystem, rest)
-    if err or target is None:
-        return err or f"Usage: /{subsystem} reject <id>"
-    if target.lower() == "all":
-        n = 0
-        for rec in wa.list_pending(subsystem):
-            if wa.discard_pending(subsystem, rec["id"]):
-                n += 1
-        return f"Rejected {n} pending {subsystem} write(s)."
-    if wa.discard_pending(subsystem, target):
-        return f"Rejected pending {subsystem} write '{target}'."
-    return f"No pending {subsystem} write with id '{target}'."
+    targets, err = _resolve_targets(subsystem, rest)
+    if err and not targets:
+        return err or f"Usage: /{subsystem} reject <n|id|all>"
+    n = 0
+    for rec in targets:
+        if wa.discard_pending(subsystem, rec["id"]):
+            n += 1
+    out = [f"Rejected {n} pending {subsystem} write(s)."]
+    if err:
+        out.append(f"Skipped: {err}")
+    return "\n".join(out)
 
 
 def _diff(rest: List[str]) -> str:
     if not rest:
-        return "Usage: /skills diff <id>"
-    rec = wa.get_pending(wa.SKILLS, rest[0])
-    if not rec:
-        return f"No pending skill write with id '{rest[0]}'."
+        return "Usage: /skills diff <n|id>"
+    targets, err = _resolve_targets(wa.SKILLS, rest)
+    if err:
+        return err
+    rec = targets[0]
     diff = wa.skill_pending_diff(rec)
     header = f"# Pending skill write {rec['id']}: {rec.get('summary', '')}\n"
     return header + "\n" + diff
