@@ -40,9 +40,19 @@ describe('desktop slash command curation', () => {
     expect(isDesktopSlashSuggestion('/redraw')).toBe(false)
     expect(isDesktopSlashSuggestion('/approve')).toBe(false)
     expect(isDesktopSlashSuggestion('/model')).toBe(false)
-    expect(isDesktopSlashSuggestion('/skills')).toBe(false)
     expect(isDesktopSlashSuggestion('/voice')).toBe(false)
     expect(isDesktopSlashSuggestion('/curator')).toBe(false)
+  })
+
+  it('surfaces /skills for pending write-approval review in desktop chat', () => {
+    // /skills pending|approve|reject|diff is served by the backend slash worker
+    // (cli.process_command → _handle_skills_command). It was previously listed
+    // as a sidebar-managed command, which hard-blocked the review surface in
+    // desktop chat (#436b2222). It now resolves to exec() like /memory does.
+    expect(resolveDesktopCommand('/skills')?.surface).toEqual({ kind: 'exec' })
+    expect(isDesktopSlashCommand('/skills')).toBe(true)
+    expect(isDesktopSlashSuggestion('/skills')).toBe(true)
+    expect(desktopSlashUnavailableMessage('/skills')).toBeNull()
   })
 
   it('routes /compact to /compress (context compression), not the TUI display toggle', () => {
@@ -268,7 +278,7 @@ describe('desktop slash command curation', () => {
 
   it('explains known commands that desktop owns elsewhere', () => {
     expect(desktopSlashUnavailableMessage('/model sonnet')).toContain('model picker')
-    expect(desktopSlashUnavailableMessage('/skills')).toContain('desktop sidebar')
+    expect(desktopSlashUnavailableMessage('/pets')).toContain('desktop sidebar')
     expect(desktopSlashUnavailableMessage('/clear')).toContain('terminal interface')
   })
 
