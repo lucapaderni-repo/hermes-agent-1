@@ -106,6 +106,40 @@ class TestClassification:
         assert "xx_unknown_tool" in names
         assert deferrable == []
 
+    def test_defer_extra_allowlist_defers_core_tools(self, monkeypatch):
+        """A6: tools.tool_search.defer_extra — a core tool on the allowlist
+        becomes deferrable (the experiment knob)."""
+        from tools.tool_search import is_deferrable_tool_name, load_config
+
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"tools": {"tool_search": {"defer_extra": ["bfl_flux3_text_to_video"]}}},
+        )
+        cfg = load_config()
+        assert "bfl_flux3_text_to_video" in cfg.defer_extra
+        # The allowlisted core tool is now deferrable.
+        assert is_deferrable_tool_name("bfl_flux3_text_to_video")
+
+    def test_defer_extra_does_not_affect_other_core_tools(self, monkeypatch):
+        """A6: only allowlisted tools defer — other core tools stay eager."""
+        from tools.tool_search import is_deferrable_tool_name, load_config
+
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"tools": {"tool_search": {"defer_extra": ["bfl_flux3_text_to_video"]}}},
+        )
+        cfg = load_config()
+        assert "bfl_flux3_text_to_video" in cfg.defer_extra
+        assert not is_deferrable_tool_name("terminal")
+        assert not is_deferrable_tool_name("read_file")
+
+    def test_defer_extra_empty_by_default(self):
+        """A6: no config → empty allowlist, current behavior preserved."""
+        from tools.tool_search import load_config
+
+        cfg = load_config()
+        assert cfg.defer_extra == ()
+
 
 # ---------------------------------------------------------------------------
 # Token estimation + threshold gate

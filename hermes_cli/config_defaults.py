@@ -2412,6 +2412,12 @@ DEFAULT_CONFIG = {
             # Absolute cap on the embedded listing in tokens (chars/4
             # estimate), regardless of context size. Range 200..60000.
             "listing_max_tokens": 4000,
+            # A6: experiment allowlist — tool names to defer beyond the
+            # automatic MCP/plugin set. Core tools named here become
+            # deferrable (the measured tool-deferral experiment). Empty
+            # by default; the experiment set is the 6 FLUX video tools +
+            # text_to_speech.
+            "defer_extra": [],
         },
     },
 

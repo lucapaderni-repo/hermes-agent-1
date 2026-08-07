@@ -96,6 +96,10 @@ class ToolSearchConfig:
     # Absolute cap on the embedded listing, regardless of context size.
     # Effective budget = min(listing_max_tokens, threshold_pct% of context).
     listing_max_tokens: int = 4000
+    # A6: experiment allowlist — tool names to defer beyond the automatic
+    # MCP/plugin set. Core tools on this list become deferrable (the
+    # measured tool-deferral experiment). Empty by default.
+    defer_extra: tuple = ()
 
     @classmethod
     def from_raw(cls, raw: Any) -> "ToolSearchConfig":
@@ -145,6 +149,15 @@ class ToolSearchConfig:
             listing = "auto"
         listing_max_tokens = max(200, min(60000, _safe_int(raw.get("listing_max_tokens"), 4000)))
 
+        # A6: experiment allowlist — normalize to a tuple of names.
+        _raw_extra = raw.get("defer_extra")
+        if isinstance(_raw_extra, str):
+            defer_extra = tuple(n.strip() for n in _raw_extra.split(",") if n.strip())
+        elif isinstance(_raw_extra, (list, tuple)):
+            defer_extra = tuple(str(n).strip() for n in _raw_extra if str(n).strip())
+        else:
+            defer_extra = ()
+
         return cls(
             enabled=enabled,
             threshold_pct=threshold_pct,
@@ -152,6 +165,7 @@ class ToolSearchConfig:
             max_search_limit=max_search_limit,
             listing=listing,
             listing_max_tokens=listing_max_tokens,
+            defer_extra=defer_extra,
         )
 
 
@@ -208,9 +222,26 @@ def is_deferrable_tool_name(name: str) -> bool:
     OR it is not in ``_HERMES_CORE_TOOLS``. Core tools are never deferred
     even when their toolset is technically plugin-provided (this protects
     against accidental shadowing).
+
+    A6: ``tools.tool_search.defer_extra`` is an experiment allowlist —
+    core tools named there become deferrable (the measured tool-deferral
+    experiment). The allowlist is consulted BEFORE the core-set exclusion.
     """
     if name in BRIDGE_TOOL_NAMES:
         return False
+    # A6: experiment allowlist overrides the core-set exclusion.
+    try:
+        from hermes_cli.config import load_config as _load_ts_cfg
+        _cfg = _load_ts_cfg() or {}
+        _tools_cfg = _cfg.get("tools") if isinstance(_cfg.get("tools"), dict) else {}
+        _ts_cfg = _tools_cfg.get("tool_search") if isinstance(_tools_cfg.get("tool_search"), dict) else {}
+        _extra = _ts_cfg.get("defer_extra")
+        if isinstance(_extra, str):
+            _extra = [n.strip() for n in _extra.split(",") if n.strip()]
+        if isinstance(_extra, (list, tuple)) and name in {str(n).strip() for n in _extra}:
+            return True
+    except Exception:
+        pass
     if name in _core_tool_names():
         return False
     # Check registry toolset for MCP prefix.
@@ -469,6 +500,14 @@ def search_catalog(catalog: List[CatalogEntry], query: str, limit: int = 5) -> L
                 scored.append((0.1, entry))
 
     scored.sort(key=lambda x: x[0], reverse=True)
+    # A6: discovery-rate probe — log every tool_search query and its hits
+    # at debug level so the experiment can measure whether the model finds
+    # deferred tools reliably. Invisible unless logging is at DEBUG.
+    logger.debug(
+        "tool_search query=%r hits=%s",
+        query,
+        ",".join(e[1].name for e in scored[:limit]) or "(none)",
+    )
     return [e for _, e in scored[:limit]]
 
 
