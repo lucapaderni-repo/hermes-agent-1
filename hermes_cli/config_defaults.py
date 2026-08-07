@@ -2343,6 +2343,15 @@ DEFAULT_CONFIG = {
     # See tools/tool_search.py for full design notes and the
     # openclaw-tool-search-report PDF in this PR for the rationale.
     "tools": {
+        # A5: mechanical cap on direct-tool schema descriptions. Tool +
+        # parameter descriptions are truncated to this many chars
+        # (longest first) to shrink the largest static block in the
+        # per-turn prefix. Structural fields (name, type, required,
+        # enum, default) are never touched, so correct-call semantics
+        # are preserved. 0 disables the pass.
+        "schema_trim": {
+            "description_max_chars": 0,
+        },
         "tool_search": {
             # Tiered disclosure: any deferrable (MCP/plugin) tool activates
             # the bridge; the listing then scales with catalog size.

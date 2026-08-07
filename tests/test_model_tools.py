@@ -412,6 +412,77 @@ class TestCoerceNumberInfNan:
         assert _coerce_number("3.14") == 3.14
         assert _coerce_number("1e3") == 1000
 
+class TestSchemaDescriptionTrim:
+    """A5: mechanical description cap on direct tool schemas.
+
+    Truncates tool + parameter descriptions to a char budget, longest
+    first, preserving all structural fields (name, type, required, enum,
+    items, default) so correct-call semantics are untouched.
+    """
+
+    def _tool(self, name="web_search", desc="", param_desc=""):
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": param_desc,
+                            "minLength": 1,
+                        },
+                        "limit": {"type": "integer", "default": 5},
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def test_truncates_tool_and_param_descriptions(self):
+        from model_tools import _trim_schema_descriptions
+
+        long = "x" * 500
+        tools = [self._tool(desc=long, param_desc=long)]
+        out = _trim_schema_descriptions(tools, max_chars=100)
+
+        fn = out[0]["function"]
+        assert len(fn["description"]) <= 100
+        assert len(fn["parameters"]["properties"]["query"]["description"]) <= 100
+        # Structural fields untouched.
+        assert fn["name"] == "web_search"
+        assert fn["parameters"]["required"] == ["query"]
+        assert fn["parameters"]["properties"]["limit"] == {"type": "integer", "default": 5}
+        assert fn["parameters"]["additionalProperties"] is False
+
+    def test_short_descriptions_untouched(self):
+        from model_tools import _trim_schema_descriptions
+
+        tools = [self._tool(desc="short", param_desc="also short")]
+        out = _trim_schema_descriptions(tools, max_chars=100)
+        assert out[0]["function"]["description"] == "short"
+        assert out[0]["function"]["parameters"]["properties"]["query"]["description"] == "also short"
+
+    def test_zero_cap_is_noop(self):
+        from model_tools import _trim_schema_descriptions
+
+        long = "x" * 500
+        tools = [self._tool(desc=long, param_desc=long)]
+        out = _trim_schema_descriptions(tools, max_chars=0)
+        assert out[0]["function"]["description"] == long
+
+    def test_does_not_mutate_input(self):
+        from model_tools import _trim_schema_descriptions
+
+        long = "x" * 500
+        tools = [self._tool(desc=long)]
+        _trim_schema_descriptions(tools, max_chars=10)
+        assert tools[0]["function"]["description"] == long
+
+
 class TestDisabledToolsetsPlatformBundle:
     """Regression test for #33924: disabling a platform bundle (hermes-*)
     must not remove core tools from other enabled toolsets."""

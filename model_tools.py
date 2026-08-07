@@ -269,6 +269,54 @@ _LEGACY_TOOLSET_MAP = {
 }
 
 
+def _trim_schema_descriptions(
+    tool_defs: List[Dict[str, Any]], max_chars: int
+) -> List[Dict[str, Any]]:
+    """A5: mechanically cap tool + parameter descriptions in direct schemas.
+
+    Truncates ``function.description`` and every parameter's
+    ``description`` to ``max_chars`` (longest first, so the biggest
+    prose blocks are cut first). Structural fields — name, type,
+    required, enum, items, default, additionalProperties — are never
+    touched, so correct-call semantics are preserved by construction.
+    Returns a new list of new dicts; the input is not mutated.
+    ``max_chars <= 0`` disables the pass (no-op).
+    """
+    if max_chars <= 0:
+        return tool_defs
+
+    def _clip(text: str) -> str:
+        if not text or len(text) <= max_chars:
+            return text
+        return text[: max_chars - 1].rstrip() + "…"
+
+    out = []
+    for td in tool_defs:
+        fn = td.get("function") or {}
+        if not isinstance(fn, dict):
+            out.append(td)
+            continue
+        new_fn = dict(fn)
+        new_fn["description"] = _clip(fn.get("description") or "")
+        params = fn.get("parameters")
+        if isinstance(params, dict):
+            new_params = dict(params)
+            props = params.get("properties")
+            if isinstance(props, dict):
+                new_props = {}
+                for pname, p in props.items():
+                    if isinstance(p, dict) and p.get("description"):
+                        np = dict(p)
+                        np["description"] = _clip(p["description"])
+                        new_props[pname] = np
+                    else:
+                        new_props[pname] = p
+                new_params["properties"] = new_props
+            new_fn["parameters"] = new_params
+        out.append({"type": "function", "function": new_fn})
+    return out
+
+
 # =============================================================================
 # get_tool_definitions  (the main schema provider)
 # =============================================================================
@@ -550,6 +598,21 @@ def _compute_tool_definitions(
                         "function": {**td["function"], "description": desc},
                     }
                     break
+
+    # A5: mechanical description cap on direct-tool schemas. Truncates
+    # tool + parameter descriptions to tools.schema_trim.description_max_chars
+    # (longest first). Structural fields are untouched, so correct-call
+    # semantics are preserved. 0 (default) disables the pass.
+    try:
+        from hermes_cli.config import load_config as _load_tools_cfg
+
+        _tools_cfg = _load_tools_cfg() or {}
+        _schema_trim = (_tools_cfg.get("tools") or {}).get("schema_trim") or {}
+        _desc_cap = _schema_trim.get("description_max_chars", 0)
+        if isinstance(_desc_cap, (int, float)) and _desc_cap > 0:
+            filtered_tools = _trim_schema_descriptions(filtered_tools, int(_desc_cap))
+    except Exception as e:  # pragma: no cover — never break tool loading
+        logger.warning("Schema description trim skipped: %s", e)
 
     if not quiet_mode:
         if filtered_tools:
