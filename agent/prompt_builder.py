@@ -1877,6 +1877,9 @@ def build_skills_system_prompt(
         # demote skill descriptions to names-only, longest first, until the
         # block fits. Names are never dropped — discoverability is preserved
         # (the same invariant the posture-driven demotion above upholds).
+        # If skill descriptions alone can't get under the cap (many skills,
+        # long category descriptions), demote category descriptions too —
+        # the category name line always survives.
         _cap = _skills_index_max_chars()
         if _cap > 0:
             _block = "<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
@@ -1896,6 +1899,22 @@ def build_skills_system_prompt(
                         + "\n".join(index_lines)
                         + "\n</available_skills>"
                     )
+                if len(_block) > _cap:
+                    _cat_lines = [
+                        (i, line)
+                        for i, line in enumerate(index_lines)
+                        if line.startswith("  ") and ": " in line
+                    ]
+                    _cat_lines.sort(key=lambda t: len(t[1]), reverse=True)
+                    for _i, _line in _cat_lines:
+                        if len(_block) <= _cap:
+                            break
+                        index_lines[_i] = _line.split(": ", 1)[0] + ":"
+                        _block = (
+                            "<available_skills>\n"
+                            + "\n".join(index_lines)
+                            + "\n</available_skills>"
+                        )
 
         result = (
             "## Skills (mandatory)\n"
