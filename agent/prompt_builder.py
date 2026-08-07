@@ -1599,6 +1599,27 @@ def _current_session_platform_hint() -> str:
         return ""
 
 
+def _skills_index_max_chars() -> int:
+    """Configured hard cap for the rendered <available_skills> block (B3).
+
+    Reads ``skills.index_max_chars`` from config.yaml (default 2000). When
+    the rendered index exceeds the cap, descriptions are dropped longest-first
+    (names-only lines) until the block fits — names are never removed, so
+    every skill stays discoverable via skill_view(name).
+    """
+    try:
+        from agent.skill_utils import _load_raw_config
+
+        cfg = _load_raw_config() or {}
+        skills_cfg = cfg.get("skills") or {}
+        cap = skills_cfg.get("index_max_chars", 2000)
+        if isinstance(cap, (int, float)) and cap > 0:
+            return int(cap)
+    except Exception:
+        pass
+    return 2000
+
+
 def build_skills_system_prompt(
     available_tools: "set[str] | None" = None,
     available_toolsets: "set[str] | None" = None,
@@ -1643,6 +1664,7 @@ def build_skills_system_prompt(
         _platform_hint,
         tuple(sorted(disabled)),
         tuple(sorted(compact_categories or ())),
+        _skills_index_max_chars(),
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -1850,6 +1872,30 @@ def build_skills_system_prompt(
                     index_lines.append(f"    - {name}: {desc}")
                 else:
                     index_lines.append(f"    - {name}")
+
+        # B3 hard cap: when the rendered block exceeds skills.index_max_chars,
+        # demote skill descriptions to names-only, longest first, until the
+        # block fits. Names are never dropped — discoverability is preserved
+        # (the same invariant the posture-driven demotion above upholds).
+        _cap = _skills_index_max_chars()
+        if _cap > 0:
+            _block = "<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
+            if len(_block) > _cap:
+                _desc_lines = [
+                    (i, line)
+                    for i, line in enumerate(index_lines)
+                    if line.startswith("    - ") and ": " in line
+                ]
+                _desc_lines.sort(key=lambda t: len(t[1]), reverse=True)
+                for _i, _line in _desc_lines:
+                    if len(_block) <= _cap:
+                        break
+                    index_lines[_i] = _line.split(": ", 1)[0]
+                    _block = (
+                        "<available_skills>\n"
+                        + "\n".join(index_lines)
+                        + "\n</available_skills>"
+                    )
 
         result = (
             "## Skills (mandatory)\n"

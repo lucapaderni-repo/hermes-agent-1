@@ -1790,6 +1790,12 @@ DEFAULT_CONFIG = {
     # always goes to ~/.hermes/skills/.
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
+        # Hard cap (chars) for the rendered <available_skills> index block in
+        # the system prompt (epic #1 / B3). When the block exceeds the cap,
+        # skill descriptions are dropped longest-first (names-only lines)
+        # until it fits — names are never removed, so every skill stays
+        # discoverable via skill_view(name).
+        "index_max_chars": 2000,
         # Substitute ${HERMES_SKILL_DIR} and ${HERMES_SESSION_ID} in SKILL.md
         # content with the absolute skill directory and the active session id
         # before the agent sees it.  Lets skill authors reference bundled

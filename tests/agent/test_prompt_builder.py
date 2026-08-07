@@ -6,6 +6,7 @@ import logging
 import sys
 
 import pytest
+from unittest.mock import patch
 
 from agent.prompt_builder import (
     _scan_context_content,
@@ -313,6 +314,56 @@ class TestBuildSkillsSystemPrompt:
         # Unfiltered call must not be served from the compacted cache entry.
         full = build_skills_system_prompt()
         assert "Write threads" in full
+
+    def test_index_cap_drops_descriptions_longest_first(self, monkeypatch, tmp_path):
+        """B3: when the rendered index exceeds skills.index_max_chars, drop
+        descriptions longest-first (names-only lines) until under the cap.
+        Names are never dropped — discoverability is preserved."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        for name, desc in [
+            ("alpha", "A very long description for alpha that goes on and on and on"),
+            ("beta", "Short beta"),
+            ("gamma", "A medium-length description for gamma skill here"),
+        ]:
+            d = tmp_path / "skills" / "tools" / name
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: {desc}\n---\n"
+            )
+
+        # Tiny cap forces demotion of the longest description(s).
+        with patch(
+            "agent.prompt_builder._skills_index_max_chars", return_value=120
+        ):
+            result = build_skills_system_prompt()
+
+        # Every name stays visible.
+        for name in ("alpha", "beta", "gamma"):
+            assert name in result
+        # The longest description is gone; the shortest survives.
+        assert "goes on and on" not in result
+        assert "Short beta" in result
+
+    def test_index_cap_keeps_block_under_limit(self, monkeypatch, tmp_path):
+        """B3: the <available_skills> block never exceeds the configured cap."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        for i in range(10):
+            d = tmp_path / "skills" / "tools" / f"skill-{i}"
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(
+                f"---\nname: skill-{i}\ndescription: Description number {i} with plenty of words\n---\n"
+            )
+
+        with patch(
+            "agent.prompt_builder._skills_index_max_chars", return_value=200
+        ):
+            result = build_skills_system_prompt()
+
+        import re
+
+        m = re.search(r"<available_skills>.*?</available_skills>", result, re.DOTALL)
+        assert m is not None
+        assert len(m.group(0)) <= 200
 
 
 
