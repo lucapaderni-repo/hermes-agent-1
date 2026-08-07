@@ -464,6 +464,20 @@ DEFAULT_CONFIG = {
     # and override the dynamic behavior. Separate from read_file tool limits.
     "context_file_max_chars": None,
 
+    # A4: per-component cap overrides (chars). Keys are component names
+    # (soul, agents, hermes_md, claude, cursorrules); values override the
+    # global context_file_max_chars for that component. Missing keys fall
+    # back to the global cap. Over-cap static components keep the running
+    # session's truncated content AND surface a visible restructure signal
+    # (never silent truncation).
+    "context_files": {
+        "soul": None,          # SOUL.md
+        "agents": None,        # AGENTS.md / agents.md
+        "hermes_md": None,     # .hermes.md / HERMES.md
+        "claude": None,        # CLAUDE.md / claude.md
+        "cursorrules": None,   # .cursorrules / .cursor/rules/*.mdc
+    },
+
     # Maximum characters returned by a single read_file call.  Reads that
     # exceed this are rejected with guidance to use offset+limit.
     # 100K chars ≈ 25–35K tokens across typical tokenisers.

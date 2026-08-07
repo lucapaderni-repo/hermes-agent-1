@@ -1309,20 +1309,29 @@ def _dynamic_context_file_max_chars(context_length: Optional[int]) -> int:
     return max(CONTEXT_FILE_MAX_CHARS, min(budget, _CONTEXT_FILE_DYNAMIC_CEILING))
 
 
-def _get_context_file_max_chars(context_length: Optional[int] = None) -> int:
+def _get_context_file_max_chars(
+    context_length: Optional[int] = None, component: Optional[str] = None
+) -> int:
     """Return the context-file truncation limit.
 
     Resolution order:
-      1. Explicit ``context_file_max_chars`` in config.yaml — user knows best,
+      1. Per-component override ``context_files.<component>`` in config.yaml
+         (A4) — wins for that component.
+      2. Explicit ``context_file_max_chars`` in config.yaml — user knows best,
          always wins (including over the dynamic cap).
-      2. Dynamic cap derived from the model's ``context_length`` when provided
+      3. Dynamic cap derived from the model's ``context_length`` when provided
          (scales the budget to the window; floor 20K, ceiling 500K).
-      3. ``CONTEXT_FILE_MAX_CHARS`` (20K) as the upstream-compatible fallback.
+      4. ``CONTEXT_FILE_MAX_CHARS`` (20K) as the upstream-compatible fallback.
     """
     try:
         from hermes_cli.config import load_config_readonly
 
-        val = load_config_readonly().get("context_file_max_chars")
+        cfg = load_config_readonly()
+        if component:
+            per_comp = (cfg.get("context_files") or {}).get(component)
+            if isinstance(per_comp, (int, float)) and per_comp > 0:
+                return int(per_comp)
+        val = cfg.get("context_file_max_chars")
         if isinstance(val, (int, float)) and val > 0:
             return int(val)
     except Exception as e:
@@ -2032,6 +2041,7 @@ def _truncate_content(
     max_chars: Optional[int] = None,
     context_length: Optional[int] = None,
     read_path: Optional[str] = None,
+    component: Optional[str] = None,
 ) -> str:
     """Head/tail truncation with a marker in the middle.
 
@@ -2039,9 +2049,12 @@ def _truncate_content(
     concrete path the agent should ``read_file`` to recover the full content
     (defaults to ``filename`` when not supplied). ``context_length`` lets the
     cap scale to the model's window when no explicit config override is set.
+    ``component`` (A4) names the static component (soul/agents/hermes_md/
+    claude/cursorrules) so a per-component cap from ``context_files`` in
+    config.yaml can override the global cap.
     """
     if max_chars is None:
-        max_chars = _get_context_file_max_chars(context_length)
+        max_chars = _get_context_file_max_chars(context_length, component=component)
     if len(content) <= max_chars:
         return content
     target = read_path or filename
@@ -2057,11 +2070,22 @@ def _truncate_content(
     tail_chars = int(max_chars * CONTEXT_TRUNCATE_TAIL_RATIO)
     head = content[:head_chars]
     tail = content[-tail_chars:]
+    # A4: augment = truncate + restructure signal. The running session
+    # keeps the truncated head+tail (existing behavior); the marker now
+    # also tells the model the file is over its static-component cap and
+    # should be restructured (root + reference files, progressive
+    # disclosure) before the next session — never silent truncation.
     marker = (
         f"\n\n[...truncated {filename}: kept {head_chars}+{tail_chars} of "
         f"{len(content)} chars. The middle is omitted — if you need the full "
         f"instructions, read the complete file with the read_file tool: "
         f"{target}]\n\n"
+        f"⚠️  RESTRUCTURE SIGNAL: {filename} exceeds its static-component "
+        f"cap ({max_chars} chars). This is a static instruction component — "
+        f"do not auto-compact it. Restructure it into a root index + "
+        f"reference files (progressive disclosure) before the next session, "
+        f"so the full instructions fit under the cap. Read the full file "
+        f"with read_file: {target}\n\n"
     )
     return head + marker + tail
 
@@ -2089,7 +2113,7 @@ def load_soul_md(context_length: Optional[int] = None) -> Optional[str]:
         content = _scan_context_content(content, "SOUL.md")
         content = _truncate_content(
             content, "SOUL.md", context_length=context_length,
-            read_path=str(soul_path),
+            read_path=str(soul_path), component="soul",
         )
         return content
     except Exception as e:
@@ -2116,7 +2140,7 @@ def _load_hermes_md(cwd_path: Path, context_length: Optional[int] = None) -> str
         result = f"## {rel}\n\n{content}"
         return _truncate_content(
             result, ".hermes.md", context_length=context_length,
-            read_path=str(hermes_md_path),
+            read_path=str(hermes_md_path), component="hermes_md",
         )
     except Exception as e:
         logger.debug("Could not read %s: %s", hermes_md_path, e)
@@ -2135,7 +2159,7 @@ def _load_agents_md(cwd_path: Path, context_length: Optional[int] = None) -> str
                     result = f"## {name}\n\n{content}"
                     return _truncate_content(
                         result, "AGENTS.md", context_length=context_length,
-                        read_path=str(candidate),
+                        read_path=str(candidate), component="agents",
                     )
             except Exception as e:
                 logger.debug("Could not read %s: %s", candidate, e)
@@ -2154,7 +2178,7 @@ def _load_claude_md(cwd_path: Path, context_length: Optional[int] = None) -> str
                     result = f"## {name}\n\n{content}"
                     return _truncate_content(
                         result, "CLAUDE.md", context_length=context_length,
-                        read_path=str(candidate),
+                        read_path=str(candidate), component="claude",
                     )
             except Exception as e:
                 logger.debug("Could not read %s: %s", candidate, e)
@@ -2190,7 +2214,7 @@ def _load_cursorrules(cwd_path: Path, context_length: Optional[int] = None) -> s
         return ""
     return _truncate_content(
         cursorrules_content, ".cursorrules", context_length=context_length,
-        read_path=str(cwd_path / ".cursorrules"),
+        read_path=str(cwd_path / ".cursorrules"), component="cursorrules",
     )
 
 

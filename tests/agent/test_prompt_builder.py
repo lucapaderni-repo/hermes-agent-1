@@ -109,6 +109,42 @@ class TestTruncateContent:
         assert len(result) < len(content)
         assert "truncated" in result.lower()
 
+    def test_truncation_marker_carries_restructure_signal(self):
+        """A4: over-cap static components get a visible restructure signal
+        (augment = truncate + signal). The running session keeps the
+        truncated content; the signal tells the model to fix the file
+        before the next session."""
+        content = "x" * (CONTEXT_FILE_MAX_CHARS + 1000)
+        result = _truncate_content(content, "AGENTS.md", read_path="/tmp/AGENTS.md")
+        assert "restructure" in result.lower()
+        assert "read_file" in result
+        assert "/tmp/AGENTS.md" in result
+
+    def test_restructure_signal_mentions_progressive_disclosure(self):
+        """A4: the signal names the fix — split into root + reference files."""
+        content = "x" * (CONTEXT_FILE_MAX_CHARS + 1000)
+        result = _truncate_content(content, "SOUL.md")
+        assert "reference" in result.lower() or "split" in result.lower()
+
+    def test_per_component_cap_override(self, monkeypatch):
+        """A4: context_files.<component> overrides the global cap for that
+        component only."""
+        def fake_load_config():
+            return {
+                "context_file_max_chars": 20000,
+                "context_files": {"soul": 5000},
+            }
+
+        monkeypatch.setattr("hermes_cli.config.load_config", fake_load_config)
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", fake_load_config)
+
+        # soul component: 5000 cap → 6000 chars truncates.
+        result = _truncate_content("x" * 6000, "SOUL.md", component="soul")
+        assert "truncated" in result.lower()
+        # agents component: no override → global 20000 cap → 6000 chars fits.
+        result2 = _truncate_content("x" * 6000, "AGENTS.md", component="agents")
+        assert "truncated" not in result2.lower()
+
 
 
 
