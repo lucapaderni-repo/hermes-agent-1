@@ -36,6 +36,56 @@ class TestSmallContextThresholdFloor:
             assert comp.threshold_percent == 0.75, ctx
             assert comp.threshold_tokens == int(ctx * 0.75), ctx
 
+    def test_configurable_floor_window_limit(self):
+        """A3: small_ctx_window_limit config — a custom limit changes which
+        models get the floor applied."""
+        with patch.object(cc, "get_model_context_length", return_value=300_000):
+            comp = ContextCompressor(
+                model="test/model", threshold_percent=0.50, quiet_mode=True,
+                small_ctx_window_limit=200_000,
+            )
+            _ = comp.context_length
+        # 300K >= custom 200K limit → no floor, configured 50% stays.
+        assert comp.threshold_percent == 0.50
+
+        with patch.object(cc, "get_model_context_length", return_value=150_000):
+            comp2 = ContextCompressor(
+                model="test/model", threshold_percent=0.50, quiet_mode=True,
+                small_ctx_window_limit=200_000,
+            )
+            _ = comp2.context_length
+        # 150K < custom 200K limit → floor applies.
+        assert comp2.threshold_percent == 0.75
+
+    def test_configurable_floor_percent(self):
+        """A3: small_ctx_threshold_percent config — a custom floor value."""
+        with patch.object(cc, "get_model_context_length", return_value=128_000):
+            comp = ContextCompressor(
+                model="test/model", threshold_percent=0.50, quiet_mode=True,
+                small_ctx_threshold_percent=0.60,
+            )
+            _ = comp.context_length
+        assert comp.threshold_percent == 0.60
+
+    def test_configurable_summary_max_tokens(self):
+        """A3: summary_max_tokens config — overrides the 5%-of-context budget."""
+        with patch.object(cc, "get_model_context_length", return_value=1_000_000):
+            comp = ContextCompressor(
+                model="test/model", threshold_percent=0.50, quiet_mode=True,
+                summary_max_tokens=3000,
+            )
+            _ = comp.context_length
+        assert comp.max_summary_tokens == 3000
+
+    def test_default_summary_max_tokens_preserves_behavior(self):
+        """A3: no config → current min(ctx*0.05, 10K) behavior."""
+        with patch.object(cc, "get_model_context_length", return_value=1_000_000):
+            comp = ContextCompressor(
+                model="test/model", threshold_percent=0.50, quiet_mode=True,
+            )
+            _ = comp.context_length
+        assert comp.max_summary_tokens == 10_000
+
 
 
 

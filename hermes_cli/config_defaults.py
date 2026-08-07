@@ -736,6 +736,17 @@ DEFAULT_CONFIG = {
                                       # models) still applies on top of overrides
                                       # (raise-only: an override above the floor
                                       # wins; one below it is raised to the floor).
+        "small_ctx_window_limit": 512000,  # A3: models with context windows below
+                                      # this get their threshold floored at
+                                      # small_ctx_threshold_percent (raise-only).
+        "small_ctx_threshold_percent": 0.75,  # A3: the raise-only floor applied
+                                      # to small-context models. Set above the
+                                      # global `threshold` to override the floor.
+        "summary_max_tokens": None,   # A3: absolute cap on the summary output
+                                      # budget. None = current behavior
+                                      # (min(5% of context, 10K)). Set e.g. 4000
+                                      # to force leaner summaries on large-window
+                                      # models.
         "idle_compact_after_seconds": 0,  # Opt-in idle compaction (0 = disabled).
                                       # When > 0, a session that resumes after at
                                       # least this many seconds of inactivity

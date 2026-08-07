@@ -1988,6 +1988,17 @@ def init_agent(
     compression_protect_first = max(
         0, int(_compression_cfg.get("protect_first_n", 3))
     )
+    # A3: configurable small-context floor + summary budget. Defaults
+    # preserve the hardcoded 512K / 0.75 / min(ctx*0.05, 10K) behavior.
+    compression_small_ctx_window_limit = int(
+        _compression_cfg.get("small_ctx_window_limit", 512_000) or 512_000
+    )
+    compression_small_ctx_threshold_percent = float(
+        _compression_cfg.get("small_ctx_threshold_percent", 0.75) or 0.75
+    )
+    compression_summary_max_tokens = _compression_cfg.get("summary_max_tokens")
+    if compression_summary_max_tokens is not None:
+        compression_summary_max_tokens = int(compression_summary_max_tokens)
     compression_abort_on_summary_failure = str(
         _compression_cfg.get("abort_on_summary_failure", False)
     ).lower() in {"true", "1", "yes"}
@@ -2497,6 +2508,9 @@ def init_agent(
             proactive_prune_min_result_chars=compression_proactive_prune_min_chars,
             proactive_prune_min_reclaim_tokens=compression_proactive_prune_min_reclaim,
             min_tail_user_messages=compression_min_tail_users,
+            small_ctx_window_limit=compression_small_ctx_window_limit,
+            small_ctx_threshold_percent=compression_small_ctx_threshold_percent,
+            summary_max_tokens=compression_summary_max_tokens,
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):

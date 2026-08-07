@@ -1508,6 +1508,7 @@ class ContextCompressor(ContextEngine):
             # applied, so the floor stacks on top of it.
             self.threshold_percent = self._effective_threshold_percent(
                 self._resolved_context_length, self._base_threshold_percent,
+                self._small_ctx_window_limit, self._small_ctx_threshold_percent,
             )
             self._emit_init_summary_once()
         return self._resolved_context_length
@@ -1536,6 +1537,8 @@ class ContextCompressor(ContextEngine):
         if _base is not None:
             self.threshold_percent = self._effective_threshold_percent(
                 value, _base,
+                getattr(self, "_small_ctx_window_limit", _SMALL_CTX_WINDOW_LIMIT),
+                getattr(self, "_small_ctx_threshold_percent", _SMALL_CTX_THRESHOLD_PERCENT),
             )
         self._threshold_tokens = None
         self._tail_token_budget = None
@@ -1577,9 +1580,15 @@ class ContextCompressor(ContextEngine):
     @property
     def max_summary_tokens(self) -> int:
         if self._max_summary_tokens is None:
-            self._max_summary_tokens = min(
-                int(self.context_length * 0.05), _SUMMARY_TOKENS_CEILING,
-            )
+            # A3: configurable override wins; otherwise the current
+            # min(ctx*0.05, 10K) behavior.
+            override = getattr(self, "_summary_max_tokens_override", None)
+            if override:
+                self._max_summary_tokens = override
+            else:
+                self._max_summary_tokens = min(
+                    int(self.context_length * 0.05), _SUMMARY_TOKENS_CEILING,
+                )
         return self._max_summary_tokens
 
     @max_summary_tokens.setter
@@ -2065,6 +2074,8 @@ class ContextCompressor(ContextEngine):
         self._base_threshold_percent = _new_base
         self.threshold_percent = self._effective_threshold_percent(
             context_length, _new_base,
+            getattr(self, "_small_ctx_window_limit", _SMALL_CTX_WINDOW_LIMIT),
+            getattr(self, "_small_ctx_threshold_percent", _SMALL_CTX_THRESHOLD_PERCENT),
         )
         # max_tokens=None here means "caller didn't specify" → keep the existing
         # output reservation. A switch that genuinely changes the output budget
@@ -2083,9 +2094,15 @@ class ContextCompressor(ContextEngine):
         # compressor stays calibrated after a model switch (e.g. 200K → 32K).
         target_tokens = int(self.threshold_tokens * self.summary_target_ratio)
         self.tail_token_budget = target_tokens
-        self.max_summary_tokens = min(
-            int(context_length * 0.05), _SUMMARY_TOKENS_CEILING,
-        )
+        # A3: configurable summary budget survives model switches; otherwise
+        # the current min(ctx*0.05, 10K) behavior.
+        override = getattr(self, "_summary_max_tokens_override", None)
+        if override:
+            self.max_summary_tokens = override
+        else:
+            self.max_summary_tokens = min(
+                int(context_length * 0.05), _SUMMARY_TOKENS_CEILING,
+            )
 
         # Reset cross-call calibration state captured under the PREVIOUS model.
         # These fields encode "the provider proved this prompt fit" / "preflight
@@ -2192,19 +2209,23 @@ class ContextCompressor(ContextEngine):
 
     @staticmethod
     def _effective_threshold_percent(
-        context_length: int, threshold_percent: float,
+        context_length: int,
+        threshold_percent: float,
+        small_ctx_window_limit: int = _SMALL_CTX_WINDOW_LIMIT,
+        small_ctx_threshold_percent: float = _SMALL_CTX_THRESHOLD_PERCENT,
     ) -> float:
         """Apply the small-context threshold floor (raise-only).
 
-        Models under ``_SMALL_CTX_WINDOW_LIMIT`` (512K) trigger at no less
-        than ``_SMALL_CTX_THRESHOLD_PERCENT`` (75%) of the window.  An
-        explicitly higher threshold (user config or per-model autoraise,
-        e.g. Codex gpt-5.5's 85%) always wins; only lower values are raised.
-        Large-context models keep the configured value — at 512K+ the default
-        50% trigger already leaves ample post-compaction headroom.
+        Models under ``small_ctx_window_limit`` (default 512K) trigger at no
+        less than ``small_ctx_threshold_percent`` (default 75%) of the
+        window.  An explicitly higher threshold (user config or per-model
+        autoraise, e.g. Codex gpt-5.5's 85%) always wins; only lower values
+        are raised.  Large-context models keep the configured value — at
+        512K+ the default 50% trigger already leaves ample post-compaction
+        headroom.
         """
-        if context_length and context_length < _SMALL_CTX_WINDOW_LIMIT:
-            return max(threshold_percent, _SMALL_CTX_THRESHOLD_PERCENT)
+        if context_length and context_length < small_ctx_window_limit:
+            return max(threshold_percent, small_ctx_threshold_percent)
         return threshold_percent
 
     @staticmethod
@@ -2270,6 +2291,9 @@ class ContextCompressor(ContextEngine):
         proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096,
         min_tail_user_messages: int = 1,
+        small_ctx_window_limit: int | None = None,
+        small_ctx_threshold_percent: float | None = None,
+        summary_max_tokens: int | None = None,
     ):
         self.model = model
         self.base_url = base_url
@@ -2284,6 +2308,17 @@ class ContextCompressor(ContextEngine):
         # override or small-context floor). Used as the fallback when switching
         # to a model with no matching override.
         self._config_threshold_percent = threshold_percent
+        # A3: configurable small-context floor (defaults preserve the
+        # hardcoded 512K / 0.75 behavior).
+        self._small_ctx_window_limit = int(small_ctx_window_limit or _SMALL_CTX_WINDOW_LIMIT)
+        self._small_ctx_threshold_percent = float(
+            small_ctx_threshold_percent or _SMALL_CTX_THRESHOLD_PERCENT
+        )
+        # A3: configurable summary budget (default None → current
+        # min(ctx*0.05, 10K) behavior).
+        self._summary_max_tokens_override = (
+            int(summary_max_tokens) if summary_max_tokens else None
+        )
         # Resolve per-model override first, then apply the small-context floor.
         self._base_threshold_percent = resolve_model_threshold(
             model, self.model_thresholds, threshold_percent,
