@@ -254,6 +254,25 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
 )
 
 
+def _session_boundary_min_messages() -> int:
+    """B5: value gate for extract-at-end — minimum session message count
+    before end-of-session extraction runs. Short sessions skip (a 2-message
+    exchange has no durable facts worth an LLM-bound extraction call).
+    Configurable via memory.session_boundary_min_messages (default 5).
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+        mem_cfg = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else {}
+        val = mem_cfg.get("session_boundary_min_messages", 5)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    except Exception:
+        pass
+    return 5
+
+
 def _is_ephemeral_scaffolding(msg: Any) -> bool:
     """Return True when ``msg`` is internal recovery scaffolding that must never
     be persisted to the durable transcript (SQLite session store or JSON log)."""
@@ -4039,10 +4058,15 @@ class AIAgent:
         manager, and on_session_end() on the context engine.
         NOT called per-turn — only at CLI exit, /reset, gateway
         session expiry, etc.
+
+        B5: gated on session value (message count) — short sessions skip
+        the extraction call but still shut down cleanly.
         """
+        msgs = messages or []
         if self._memory_manager:
             try:
-                self._memory_manager.on_session_end(messages or [])
+                if not _session_boundary_min_messages() or len(msgs) >= _session_boundary_min_messages():
+                    self._memory_manager.on_session_end(msgs)
             except Exception as e:
                 logger.warning("Memory provider on_session_end failed during shutdown: %s", e, exc_info=True)
             try:
@@ -4063,10 +4087,23 @@ class AIAgent:
         """Trigger end-of-session extraction without tearing providers down.
         Called when session_id rotates (e.g. /new, context compression);
         providers keep their state and continue running under the old
-        session_id — they just flush pending extraction now."""
+        session_id — they just flush pending extraction now.
+
+        B5: gated on session value (message count). Short sessions skip
+        extraction — a 2-message exchange has no durable facts worth an
+        LLM-bound extraction call. The gate is configurable via
+        memory.session_boundary_min_messages (default 5).
+        """
+        msgs = messages or []
+        if not _session_boundary_min_messages() or len(msgs) < _session_boundary_min_messages():
+            logger.debug(
+                "Session-boundary extraction skipped: %d messages < gate %d",
+                len(msgs), _session_boundary_min_messages(),
+            )
+            return
         if self._memory_manager:
             try:
-                self._memory_manager.on_session_end(messages or [])
+                self._memory_manager.on_session_end(msgs)
             except Exception:
                 pass
         # Notify context engine of session end too — same lifecycle moment as
@@ -4079,7 +4116,7 @@ class AIAgent:
             try:
                 self.context_compressor.on_session_end(
                     self.session_id or "",
-                    messages or [],
+                    msgs,
                 )
             except Exception:
                 pass

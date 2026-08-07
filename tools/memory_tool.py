@@ -365,6 +365,30 @@ class MemoryStore:
         get_memory_dir().mkdir(parents=True, exist_ok=True)
         self._write_file(self._path_for(target), self._entries_for(target))
 
+    def curate_at_start(self) -> Dict[str, Any]:
+        """B5: curate-at-start gate — report which dynamic components are
+        over cap at session start.
+
+        Subtractive fresh-eye compaction is gated on cap: no churn when
+        under cap. Returns a report dict; the caller decides whether to
+        run the actual curation (the model's consolidation loop) based on
+        the over-cap flags. Never mutates here — this is the gate, not
+        the pass.
+        """
+        mem_count = self._char_count("memory")
+        mem_limit = self._char_limit("memory")
+        user_count = self._char_count("user")
+        user_limit = self._char_limit("user")
+        mem_over = mem_limit > 0 and mem_count > mem_limit
+        user_over = user_limit > 0 and user_count > user_limit
+        return {
+            "memory_over_cap": mem_over,
+            "user_over_cap": user_over,
+            "memory_usage": f"{mem_count}/{mem_limit}",
+            "user_usage": f"{user_count}/{user_limit}",
+            "curated": False,
+        }
+
     def _entries_for(self, target: str) -> List[str]:
         if target == "user":
             return self.user_entries

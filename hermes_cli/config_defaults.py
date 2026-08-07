@@ -1680,6 +1680,11 @@ DEFAULT_CONFIG = {
         "write_approval": False,
         "memory_char_limit": 2200,   # ~800 tokens at 2.75 chars/token
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
+        # B5: value gate for extract-at-end — minimum session message count
+        # before end-of-session extraction runs. Short sessions skip (a
+        # 2-message exchange has no durable facts worth an LLM-bound
+        # extraction call).
+        "session_boundary_min_messages": 5,
         # External memory provider plugin (empty = built-in only).
         # Set to a provider name to activate: "openviking", "mem0",
         # "hindsight", "holographic", "retaindb", "byterover".

@@ -10,7 +10,7 @@ instance.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 def _make_minimal_agent(memory_manager, context_compressor, session_id="abc"):
@@ -37,8 +37,10 @@ def test_commit_memory_session_notifies_context_engine():
     ctx = MagicMock()
     agent = _make_minimal_agent(mm, ctx, session_id="sess-42")
 
-    msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
-    agent.commit_memory_session(msgs)
+    # B5: the value gate (default 5 messages) must be satisfied.
+    msgs = [{"role": "user", "content": f"m{i}"} for i in range(6)]
+    with patch("run_agent._session_boundary_min_messages", return_value=5):
+        agent.commit_memory_session(msgs)
 
     mm.on_session_end.assert_called_once_with(msgs)
     ctx.on_session_end.assert_called_once_with("sess-42", msgs)
