@@ -487,6 +487,16 @@ class Mem0MemoryProvider(MemoryProvider):
                 results = backend.search(
                     query, filters=self._read_filters(), top_k=10, rerank=False,
                 )
+                # A7 calibration probe: log the score distribution on every
+                # prefetch so prefetch_min_score can be set from real data
+                # (debug level — invisible unless logging is at DEBUG).
+                _scores = [r.get("score") for r in (results or []) if r.get("score") is not None]
+                if _scores:
+                    logger.debug(
+                        "Mem0 prefetch scores (top-1=%.4f, n=%d): %s",
+                        _scores[0], len(_scores),
+                        ", ".join(f"{s:.4f}" for s in _scores[:10]),
+                    )
                 # A7: relevance gate — skip injection entirely when the
                 # top-1 memory doesn't clear the threshold. mem0_search
                 # remains the backstop for the model.

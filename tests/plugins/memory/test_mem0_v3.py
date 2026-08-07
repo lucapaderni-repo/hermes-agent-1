@@ -230,6 +230,21 @@ class TestMem0PrefetchCaps:
         assert "memory 0" in result
         assert "memory 2" in result
 
+    def test_score_probe_logs_distribution(self, caplog):
+        """A7 calibration probe: prefetch logs the score distribution at
+        debug level so prefetch_min_score can be set from real data."""
+        backend = FakeBackend(search_results=[
+            {"id": "m1", "memory": "a", "score": 0.9},
+            {"id": "m2", "memory": "b", "score": 0.4},
+        ])
+        provider = self._make_provider(backend)
+        with caplog.at_level("DEBUG", logger="plugins.memory.mem0"):
+            provider.prefetch("test query")
+        assert any(
+            "Mem0 prefetch scores" in r.message and "0.9000" in r.message and "0.4000" in r.message
+            for r in caplog.records
+        )
+
 
 class TestMem0Prefetch:
     """prefetch() must recall on the CURRENT question, synchronously.
