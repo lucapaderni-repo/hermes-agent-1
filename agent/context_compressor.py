@@ -5845,6 +5845,28 @@ This compaction should PRIORITISE preserving all information related to the focu
                 "micro compaction telemetry: %s",
                 json.dumps(payload, sort_keys=True, separators=(",", ":")),
             )
+            # A2: persist a content-free record so the baseline script can
+            # report micro-compaction behavior. Never raises.
+            try:
+                session_db = getattr(self, "_session_db", None)
+                session_id = getattr(self, "_session_id", "") or ""
+                if session_db is not None and session_id:
+                    session_db.record_compaction_event(
+                        session_id=session_id,
+                        event_type="micro",
+                        trigger_source="micro_compact",
+                        messages_before=messages_before,
+                        messages_after=messages_after,
+                        tokens_before=_safe_int(tokens_before),
+                        tokens_after=_safe_int(tokens_after),
+                        tokens_saved_estimate=_safe_int(delta) if delta is not None and delta < 0 else None,
+                        summary_tokens=_safe_int(exchange_tokens),
+                        duration_ms=_safe_int(duration_ms),
+                        main_model=self.model or "",
+                        aux_model=self.summary_model or "",
+                    )
+            except Exception as exc:
+                logger.debug("micro compaction event record failed: %s", exc)
         except Exception as exc:
             logger.debug("failed to emit micro-compaction telemetry: %s", exc)
 
@@ -6815,6 +6837,33 @@ This compaction should PRIORITISE preserving all information related to the focu
                 savings_pct,
             )
             logger.info("Compression #%d complete", self.compression_count)
+
+        # A2: persist a content-free compaction record so the baseline
+        # script can report what the compressor did (tokens saved, why
+        # triggered). Never raises — telemetry must not break a turn.
+        try:
+            session_db = getattr(self, "_session_db", None)
+            session_id = getattr(self, "_session_id", "") or ""
+            if session_db is not None and session_id:
+                telemetry = getattr(self, "_active_compression_telemetry", None) or {}
+                session_db.record_compaction_event(
+                    session_id=session_id,
+                    event_type="batch",
+                    trigger_source=str(telemetry.get("trigger_source") or ""),
+                    messages_before=n_messages,
+                    messages_after=len(compressed),
+                    tokens_before=_safe_int(pre_estimate),
+                    tokens_after=_safe_int(new_estimate),
+                    tokens_saved_estimate=_safe_int(saved_estimate),
+                    summary_tokens=_safe_int(telemetry.get("aux_output_reservation")),
+                    fallback_used=bool(telemetry.get("fallback_used")),
+                    commit_status=str(telemetry.get("commit_status") or "committed"),
+                    duration_ms=_safe_int(telemetry.get("total_duration_ms")),
+                    main_model=self.model or "",
+                    aux_model=self.summary_model or "",
+                )
+        except Exception as exc:
+            logger.debug("compaction event record failed: %s", exc)
 
         # Enforced invariant (#57491): no compacted message may leave compress()
         # carrying a session-store persistence marker. The per-site strips above

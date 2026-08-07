@@ -4281,3 +4281,69 @@ class TestPerformancePragmasEndToEnd:
             assert self._read(ro._conn) == defaults
         finally:
             ro.close()
+
+
+class TestCompactionEvents:
+    """A2: compaction observability — records persist and are queryable."""
+
+    def test_record_and_query_batch_event(self, db):
+        db.record_compaction_event(
+            session_id="s1",
+            event_type="batch",
+            trigger_source="threshold",
+            messages_before=120,
+            messages_after=40,
+            tokens_before=30000,
+            tokens_after=10000,
+            tokens_saved_estimate=20000,
+            summary_tokens=800,
+            fallback_used=False,
+            commit_status="committed",
+            duration_ms=1500,
+            main_model="deepseek-v4-flash:0731",
+            aux_model="deepseek-v4-flash:0731",
+        )
+        events = db.query_compaction_events(session_id="s1")
+        assert len(events) == 1
+        e = events[0]
+        assert e["event_type"] == "batch"
+        assert e["trigger_source"] == "threshold"
+        assert e["messages_before"] == 120
+        assert e["messages_after"] == 40
+        assert e["tokens_saved_estimate"] == 20000
+        assert e["fallback_used"] == 0
+        assert e["main_model"] == "deepseek-v4-flash:0731"
+
+    def test_record_micro_event_and_query_all(self, db):
+        db.record_compaction_event(
+            session_id="s1", event_type="micro", trigger_source="micro_compact",
+            messages_before=10, messages_after=8, tokens_before=5000,
+            tokens_after=3000, tokens_saved_estimate=2000,
+        )
+        db.record_compaction_event(
+            session_id="s2", event_type="batch", trigger_source="threshold",
+            messages_before=50, messages_after=20,
+        )
+        all_events = db.query_compaction_events()
+        assert len(all_events) == 2
+        s1_events = db.query_compaction_events(session_id="s1")
+        assert len(s1_events) == 1
+        assert s1_events[0]["event_type"] == "micro"
+
+    def test_query_since_filter(self, db):
+        import time
+
+        now = time.time()
+        db.record_compaction_event(
+            session_id="s1", event_type="batch", triggered_at=now - 100,
+        )
+        db.record_compaction_event(
+            session_id="s1", event_type="micro", triggered_at=now,
+        )
+        recent = db.query_compaction_events(session_id="s1", since=now - 10)
+        assert len(recent) == 1
+        assert recent[0]["event_type"] == "micro"
+
+    def test_empty_session_id_is_noop(self, db):
+        db.record_compaction_event(session_id="", event_type="batch")
+        assert db.query_compaction_events() == []

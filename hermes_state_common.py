@@ -330,6 +330,26 @@ CREATE TABLE IF NOT EXISTS compression_locks (
     expires_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS compaction_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,          -- 'batch' | 'micro'
+    triggered_at REAL NOT NULL,
+    trigger_source TEXT NOT NULL DEFAULT '',
+    messages_before INTEGER,
+    messages_after INTEGER,
+    tokens_before INTEGER,
+    tokens_after INTEGER,
+    tokens_saved_estimate INTEGER,
+    summary_tokens INTEGER,
+    fallback_used INTEGER NOT NULL DEFAULT 0,
+    commit_status TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER,
+    main_model TEXT NOT NULL DEFAULT '',
+    aux_model TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_compaction_events_session ON compaction_events(session_id, triggered_at);
+
 CREATE TABLE IF NOT EXISTS async_delegations (
     delegation_id TEXT PRIMARY KEY,
     origin_session TEXT NOT NULL,

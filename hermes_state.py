@@ -4040,6 +4040,106 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             "error": error,
         }
 
+    def record_compaction_event(
+        self,
+        *,
+        session_id: str,
+        event_type: str,
+        triggered_at: Optional[float] = None,
+        trigger_source: str = "",
+        messages_before: Optional[int] = None,
+        messages_after: Optional[int] = None,
+        tokens_before: Optional[int] = None,
+        tokens_after: Optional[int] = None,
+        tokens_saved_estimate: Optional[int] = None,
+        summary_tokens: Optional[int] = None,
+        fallback_used: bool = False,
+        commit_status: str = "",
+        duration_ms: Optional[int] = None,
+        main_model: str = "",
+        aux_model: str = "",
+    ) -> None:
+        """A2: persist one compaction record (batch or micro).
+
+        Content-free observability: what was compressed (message/token
+        counts), tokens saved, and why it triggered. Never raises — a
+        telemetry write must not break a turn.
+        """
+        if not session_id:
+            return
+        try:
+            self._execute_write(
+                lambda conn: conn.execute(
+                    "INSERT INTO compaction_events ("
+                    " session_id, event_type, triggered_at, trigger_source,"
+                    " messages_before, messages_after, tokens_before, tokens_after,"
+                    " tokens_saved_estimate, summary_tokens, fallback_used,"
+                    " commit_status, duration_ms, main_model, aux_model"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        session_id,
+                        event_type,
+                        triggered_at if triggered_at is not None else time.time(),
+                        trigger_source or "",
+                        messages_before,
+                        messages_after,
+                        tokens_before,
+                        tokens_after,
+                        tokens_saved_estimate,
+                        summary_tokens,
+                        1 if fallback_used else 0,
+                        commit_status or "",
+                        duration_ms,
+                        main_model or "",
+                        aux_model or "",
+                    ),
+                )
+            )
+        except sqlite3.Error as exc:
+            logger.warning("record_compaction_event(%s) failed: %s", session_id, exc)
+
+    def query_compaction_events(
+        self,
+        session_id: Optional[str] = None,
+        *,
+        since: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """A2: query compaction records (optionally per-session / since)."""
+        sql = "SELECT * FROM compaction_events"
+        where = []
+        params: list = []
+        if session_id:
+            where.append("session_id = ?")
+            params.append(session_id)
+        if since is not None:
+            where.append("triggered_at >= ?")
+            params.append(since)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY triggered_at DESC LIMIT ?"
+        params.append(int(limit))
+        try:
+            with self._lock:
+                rows = self._conn.execute(sql, params).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning("query_compaction_events failed: %s", exc)
+            return []
+        out = []
+        for row in rows:
+            if isinstance(row, sqlite3.Row):
+                out.append(dict(row))
+            else:
+                keys = [
+                    "id", "session_id", "event_type", "triggered_at",
+                    "trigger_source", "messages_before", "messages_after",
+                    "tokens_before", "tokens_after", "tokens_saved_estimate",
+                    "summary_tokens", "fallback_used", "commit_status",
+                    "duration_ms", "main_model", "aux_model",
+                ]
+                out.append(dict(zip(keys, row)))
+        return out
+
     def restore_compression_failure_cooldown_row(
         self,
         session_id: str,
