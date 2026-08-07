@@ -24,10 +24,18 @@ setup`):
                        store. When unset, the gateway-native id (e.g. Telegram
                        numeric id, Discord snowflake) is used instead.
   agent_id           — Agent identifier (default: hermes)
+  prefetch_max_memories — A7: max memories injected per turn (default 10)
+  prefetch_max_chars    — A7: max chars for the injected block (default 2000;
+                          0 = unbounded)
+  prefetch_min_score    — A7: relevance gate — skip injection when the top-1
+                          memory score is below this threshold (default 0 =
+                          off). mem0_search remains the backstop.
 
 The matching MEM0_MODE / MEM0_USER_ID / MEM0_AGENT_ID environment variables are
 still read as a backward-compatible fallback, but mem0.json is the canonical
-home for these non-secret settings.
+home for these non-secret settings. The A7 prefetch knobs also accept
+MEM0_PREFETCH_MAX_MEMORIES / MEM0_PREFETCH_MAX_CHARS / MEM0_PREFETCH_MIN_SCORE
+env vars.
 """
 
 from __future__ import annotations
@@ -45,6 +53,31 @@ from agent.secret_scope import get_secret
 from tools.registry import tool_error
 
 logger = logging.getLogger(__name__)
+
+
+def _fit_memory_lines(lines: list[str], max_chars: int) -> list[str]:
+    """A7: drop longest memories first until the block fits ``max_chars``.
+
+    Preserves search order (relevance-descending) — the top hits are the
+    most relevant, so we cut from the tail of the sorted-by-length list
+    but keep the surviving lines in their original order.
+    """
+    if max_chars <= 0 or not lines:
+        return lines
+    # Greedy: drop the longest line until the total fits. Each line is
+    # rendered as "- {line}\n", so account for the 3-char prefix + newline.
+    total = sum(len(l) + 4 for l in lines)
+    if total <= max_chars:
+        return lines
+    by_len = sorted(range(len(lines)), key=lambda i: len(lines[i]), reverse=True)
+    drop = set()
+    for i in by_len:
+        if total <= max_chars:
+            break
+        total -= len(lines[i]) + 4
+        drop.add(i)
+    return [l for i, l in enumerate(lines) if i not in drop]
+
 
 # Circuit breaker: after this many consecutive failures, pause API calls
 # for _BREAKER_COOLDOWN_SECS to avoid hammering a down server.
@@ -89,6 +122,12 @@ def _load_config() -> dict:
         "api_key": get_secret("MEM0_API_KEY", ""),
         "host": os.environ.get("MEM0_HOST", ""),
         "agent_id": os.environ.get("MEM0_AGENT_ID", "hermes"),
+        # A7: prefetch injection caps + relevance gate. All three are
+        # configurable via env or mem0.json; defaults preserve the
+        # pre-A7 behavior (top-10, no char cap, no relevance gate).
+        "prefetch_max_memories": int(os.environ.get("MEM0_PREFETCH_MAX_MEMORIES", "10")),
+        "prefetch_max_chars": int(os.environ.get("MEM0_PREFETCH_MAX_CHARS", "2000")),
+        "prefetch_min_score": float(os.environ.get("MEM0_PREFETCH_MIN_SCORE", "0")),
         "oss": {},
     }
     # Only carry user_id when the operator explicitly configured one (env or
@@ -363,6 +402,11 @@ class Mem0MemoryProvider(MemoryProvider):
         self._rerank_default = (
             _rr.lower() in ("true", "1", "yes") if isinstance(_rr, str) else bool(_rr)
         )
+        # A7: prefetch injection caps + relevance gate (configurable via env
+        # or mem0.json; defaults preserve pre-A7 behavior).
+        self._prefetch_max_memories = max(1, int(self._config.get("prefetch_max_memories", 10) or 10))
+        self._prefetch_max_chars = max(0, int(self._config.get("prefetch_max_chars", 2000) or 2000))
+        self._prefetch_min_score = float(self._config.get("prefetch_min_score", 0) or 0)
         self._channel = kwargs.get("platform") or "cli"
         self._backend = self._create_backend()
         if self._backend and not self._atexit_registered:
@@ -443,7 +487,26 @@ class Mem0MemoryProvider(MemoryProvider):
                 results = backend.search(
                     query, filters=self._read_filters(), top_k=10, rerank=False,
                 )
+                # A7: relevance gate — skip injection entirely when the
+                # top-1 memory doesn't clear the threshold. mem0_search
+                # remains the backstop for the model.
+                min_score = getattr(self, "_prefetch_min_score", 0.0)
+                if min_score > 0:
+                    results = [
+                        r for r in (results or [])
+                        if (r.get("score") or 0) >= min_score
+                    ]
                 lines = [r.get("memory", "") for r in (results or []) if r.get("memory")]
+                # A7: count cap — keep the top-N memories (search order is
+                # relevance-descending).
+                max_memories = getattr(self, "_prefetch_max_memories", 10)
+                if max_memories > 0:
+                    lines = lines[:max_memories]
+                # A7: char cap — drop longest memories first until the block
+                # fits, so the injected block is bounded.
+                max_chars = getattr(self, "_prefetch_max_chars", 2000)
+                if max_chars > 0:
+                    lines = _fit_memory_lines(lines, max_chars)
                 if lines:
                     body = "## Mem0 Memory\n" + "\n".join(f"- {l}" for l in lines)
                 self._record_success()

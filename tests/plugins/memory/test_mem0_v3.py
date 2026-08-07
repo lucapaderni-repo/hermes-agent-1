@@ -146,6 +146,91 @@ class TestMem0V3Internal:
         assert call[2]["infer"] is True
 
 
+class TestMem0PrefetchCaps:
+    """A7: Mem0 prefetch injection is hard-capped and gated on relevance.
+
+    - prefetch_max_memories: max memories injected (default 10)
+    - prefetch_max_chars: max chars for the injected block (default 2000)
+    - prefetch_min_score: skip injection when top-1 score is below the
+      threshold (default 0 = off, preserving current behavior)
+    """
+
+    def _make_provider(self, backend, config=None):
+        provider = Mem0MemoryProvider()
+        provider.initialize("test-session")
+        provider._user_id = "u123"
+        provider._agent_id = "hermes"
+        provider._backend = backend
+        if config:
+            provider._prefetch_max_memories = config.get("prefetch_max_memories", 10)
+            provider._prefetch_max_chars = config.get("prefetch_max_chars", 2000)
+            provider._prefetch_min_score = config.get("prefetch_min_score", 0.0)
+        return provider
+
+    def test_caps_memory_count(self):
+        backend = FakeBackend(search_results=[
+            {"id": f"m{i}", "memory": f"memory {i}", "score": 0.9} for i in range(5)
+        ])
+        provider = self._make_provider(backend, {"prefetch_max_memories": 2})
+        result = provider.prefetch("test query")
+        # Only 2 memories injected.
+        assert result.count("- memory") == 2
+        assert "memory 0" in result
+        assert "memory 1" in result
+        assert "memory 2" not in result
+
+    def test_caps_total_chars(self):
+        long_mem = "x" * 500
+        backend = FakeBackend(search_results=[
+            {"id": "m1", "memory": long_mem, "score": 0.9},
+            {"id": "m2", "memory": "short", "score": 0.8},
+        ])
+        provider = self._make_provider(backend, {"prefetch_max_chars": 300})
+        result = provider.prefetch("test query")
+        # Block (minus header) stays under the cap.
+        body = result.replace("## Mem0 Memory\n", "")
+        assert len(body) <= 300
+        # The short memory survives; the long one is dropped (longest first).
+        assert "short" in result
+        assert "x" * 500 not in result
+
+    def test_relevance_gate_skips_injection_below_threshold(self):
+        backend = FakeBackend(search_results=[
+            {"id": "m1", "memory": "weak match", "score": 0.2},
+        ])
+        provider = self._make_provider(backend, {"prefetch_min_score": 0.5})
+        result = provider.prefetch("test query")
+        assert result == ""
+
+    def test_relevance_gate_injects_above_threshold(self):
+        backend = FakeBackend(search_results=[
+            {"id": "m1", "memory": "strong match", "score": 0.8},
+        ])
+        provider = self._make_provider(backend, {"prefetch_min_score": 0.5})
+        result = provider.prefetch("test query")
+        assert "strong match" in result
+
+    def test_relevance_gate_filters_low_score_memories(self):
+        backend = FakeBackend(search_results=[
+            {"id": "m1", "memory": "strong match", "score": 0.8},
+            {"id": "m2", "memory": "weak match", "score": 0.2},
+        ])
+        provider = self._make_provider(backend, {"prefetch_min_score": 0.5})
+        result = provider.prefetch("test query")
+        assert "strong match" in result
+        assert "weak match" not in result
+
+    def test_defaults_preserve_current_behavior(self):
+        """No config → top_k 10, no char cap, no relevance gate."""
+        backend = FakeBackend(search_results=[
+            {"id": f"m{i}", "memory": f"memory {i}", "score": 0.1} for i in range(3)
+        ])
+        provider = self._make_provider(backend)
+        result = provider.prefetch("test query")
+        assert "memory 0" in result
+        assert "memory 2" in result
+
+
 class TestMem0Prefetch:
     """prefetch() must recall on the CURRENT question, synchronously.
 
