@@ -40,13 +40,32 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from tools.registry import tool_error
 
 logger = logging.getLogger("tools.tool_search")
+
+
+def _append_event(filename: str, payload: Dict[str, Any]) -> None:
+    """Append one JSONL event to ~/.hermes/state/<filename>.
+
+    Durable telemetry for the weekly instruction-system report (A6
+    discovery rate, A7 score distribution). Append-only, rotation-safe,
+    never raises — a telemetry write must not break a turn.
+    """
+    try:
+        state_dir = os.path.join(os.path.expanduser("~"), ".hermes", "state")
+        os.makedirs(state_dir, exist_ok=True)
+        path = os.path.join(state_dir, filename)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 # Bridge tool names. These names are reserved and may not collide with a
@@ -945,6 +964,19 @@ def dispatch_tool_search(args: Dict[str, Any],
         "total_available": len(catalog),
         "matches": [_format_search_hit(h) for h in hits],
     }
+    # A6: durable discovery event — append-only JSONL so the weekly
+    # instruction-system report can measure discovery rate without
+    # scraping rotated debug logs. Never raises (telemetry).
+    try:
+        _append_event("tool_search_events.jsonl", {
+            "ts": time.time(),
+            "query": query,
+            "limit": limit,
+            "total_available": len(catalog),
+            "hits": [h.name for h in hits],
+        })
+    except Exception:
+        pass
     if not hits and catalog:
         result["available_sources"] = _available_source_summary(catalog)
         result["hint"] = (

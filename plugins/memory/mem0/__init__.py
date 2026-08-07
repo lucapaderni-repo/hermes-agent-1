@@ -497,6 +497,25 @@ class Mem0MemoryProvider(MemoryProvider):
                         _scores[0], len(_scores),
                         ", ".join(f"{s:.4f}" for s in _scores[:10]),
                     )
+                    # A7: durable score event — append-only JSONL so the
+                    # weekly instruction-system report can calibrate
+                    # prefetch_min_score from real distributions without
+                    # scraping rotated debug logs. Never raises.
+                    try:
+                        import json as _json
+                        import os as _os
+                        import time as _time
+                        _state_dir = _os.path.join(_os.path.expanduser("~"), ".hermes", "state")
+                        _os.makedirs(_state_dir, exist_ok=True)
+                        with open(_os.path.join(_state_dir, "mem0_prefetch_events.jsonl"), "a", encoding="utf-8") as _fh:
+                            _fh.write(_json.dumps({
+                                "ts": _time.time(),
+                                "top1": _scores[0],
+                                "n": len(_scores),
+                                "scores": [round(s, 4) for s in _scores[:10]],
+                            }, ensure_ascii=False) + "\n")
+                    except Exception:
+                        pass
                 # A7: relevance gate — skip injection entirely when the
                 # top-1 memory doesn't clear the threshold. mem0_search
                 # remains the backstop for the model.
