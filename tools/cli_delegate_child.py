@@ -196,7 +196,7 @@ class CLIDelegateChild:
             except (OSError, ValueError, TypeError):
                 usage = {}
             try:
-                self._apply_usage(usage)
+                api_calls = self._apply_usage(usage)
             except (AttributeError, TypeError, ValueError) as exc:
                 return self._failure_result(
                     f"CLI subprocess wrote an invalid usage receipt: {exc}",
@@ -248,12 +248,12 @@ class CLIDelegateChild:
             return {
                 "final_response": summary,
                 "completed": True,
-                "api_calls": int(usage.get("api_calls") or 0),
+                "api_calls": api_calls,
                 "messages": [],
                 "cli_exit_code": process.returncode,
             }
 
-    def _apply_usage(self, usage: dict[str, Any]) -> None:
+    def _apply_usage(self, usage: dict[str, Any]) -> int:
         self.runtime_provider = str(usage.get("provider") or "")
         if not self.provider:
             self.provider = self.runtime_provider
@@ -266,6 +266,7 @@ class CLIDelegateChild:
         self.session_estimated_cost_usd = float(usage.get("estimated_cost_usd") or 0.0)
         self.session_cost_status = str(usage.get("cost_status") or "unknown")
         self.session_cost_source = str(usage.get("cost_source") or "none")
+        return int(usage.get("api_calls") or 0)
 
     def _failure_result(
         self,

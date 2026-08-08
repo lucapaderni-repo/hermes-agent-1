@@ -766,6 +766,51 @@ def test_cli_runtime_malformed_usage_receipt_keeps_zero_exit_audit_receipt(tmp_p
     assert "invalid usage receipt" in entry["error"].lower()
 
 
+def test_cli_runtime_malformed_api_calls_keeps_zero_exit_audit_receipt(tmp_path):
+    child = _cli_child(tmp_path)
+
+    def fake_popen(command, **_kwargs):
+        usage_path = Path(command[command.index("--usage-file") + 1])
+        usage_path.write_text(
+            json.dumps(
+                {
+                    "session_id": child.session_id,
+                    "provider": "canonical-runtime-provider",
+                    "model": "canonical-runtime-model",
+                    "api_calls": "not-an-integer",
+                }
+            ),
+            encoding="utf-8",
+        )
+        process = MagicMock(pid=450, returncode=0)
+        process.communicate.return_value = ("plausible success", "")
+        return process
+
+    with (
+        patch("tools.cli_delegate_child.subprocess.Popen", side_effect=fake_popen),
+        patch("tools.delegate_tool._build_cli_child", return_value=child),
+    ):
+        result = json.loads(
+            delegate_task(
+                goal="review",
+                runtime="cli",
+                provider="custom:test",
+                model="test-model",
+                parent_agent=_parent(),
+            )
+        )
+
+    entry = result["results"][0]
+    assert entry["status"] == "failed"
+    assert entry["runtime"] == "cli"
+    assert entry["session_id"] == child.session_id
+    assert entry["pid"] == 450
+    assert entry["provider"] == "custom:test"
+    assert entry["model"] == "test-model"
+    assert entry["cli_exit_code"] == 0
+    assert "invalid usage receipt" in entry["error"].lower()
+
+
 def test_cli_batch_setup_failure_closes_built_child_and_returns_audit_receipt():
     built = MagicMock()
     built.session_id = "built-child"
