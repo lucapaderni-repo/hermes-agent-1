@@ -22,6 +22,7 @@ Env var fallbacks (used when the corresponding arg is not passed):
 from __future__ import annotations
 
 import logging
+import json
 import os
 import sys
 from contextlib import redirect_stderr, redirect_stdout
@@ -30,6 +31,107 @@ from typing import Optional
 
 from gateway.session_context import declare_stateless_channel
 from hermes_cli.fallback_config import get_fallback_chain
+
+
+_DELEGATE_ENV_NAMES = (
+    "HERMES_DELEGATE_SESSION_ID",
+    "HERMES_DELEGATE_PARENT_SESSION_ID",
+    "HERMES_DELEGATE_ROLE",
+    "HERMES_DELEGATE_DEPTH",
+    "HERMES_DELEGATE_MAX_ITERATIONS",
+    "HERMES_DELEGATE_AUTO_APPROVE",
+    "HERMES_DELEGATE_ENABLED_TOOLSETS",
+    "HERMES_DELEGATE_DISABLED_TOOLSETS",
+    "HERMES_DELEGATE_PROMPT_FILE",
+    "HERMES_DELEGATE_SYSTEM_PROMPT_FILE",
+)
+
+
+def _read_delegate_envelope() -> dict | None:
+    """Return the validated internal CLI-delegation handoff, when present."""
+    if not any(name in os.environ for name in _DELEGATE_ENV_NAMES):
+        return None
+
+    def _required(name: str) -> str:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            raise ValueError(f"internal CLI delegation state is missing {name}")
+        return value
+
+    def _string_list(name: str) -> list[str]:
+        raw = _required(name)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"internal CLI delegation state has malformed {name}: {exc.msg}"
+            ) from exc
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise ValueError(
+                f"internal CLI delegation state requires {name} to be a JSON string list"
+            )
+        return value
+
+    def _required_file(name: str) -> str:
+        path = Path(_required(name))
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(
+                f"internal CLI delegation state could not read {name}: {exc}"
+            ) from exc
+
+    role = _required("HERMES_DELEGATE_ROLE")
+    if role not in {"leaf", "orchestrator"}:
+        raise ValueError(
+            "internal CLI delegation state requires HERMES_DELEGATE_ROLE "
+            "to be 'leaf' or 'orchestrator'"
+        )
+
+    depth_text = _required("HERMES_DELEGATE_DEPTH")
+    try:
+        depth = int(depth_text)
+    except ValueError as exc:
+        raise ValueError(
+            "internal CLI delegation state requires HERMES_DELEGATE_DEPTH "
+            "to be a non-negative integer"
+        ) from exc
+    if depth < 0:
+        raise ValueError(
+            "internal CLI delegation state requires HERMES_DELEGATE_DEPTH "
+            "to be a non-negative integer"
+        )
+
+    max_iterations_text = _required("HERMES_DELEGATE_MAX_ITERATIONS")
+    try:
+        max_iterations = int(max_iterations_text)
+    except ValueError as exc:
+        raise ValueError(
+            "internal CLI delegation state requires HERMES_DELEGATE_MAX_ITERATIONS "
+            "to be a positive integer"
+        ) from exc
+    if max_iterations <= 0:
+        raise ValueError(
+            "internal CLI delegation state requires HERMES_DELEGATE_MAX_ITERATIONS "
+            "to be a positive integer"
+        )
+
+    return {
+        "session_id": _required("HERMES_DELEGATE_SESSION_ID"),
+        "parent_session_id": os.environ.get(
+            "HERMES_DELEGATE_PARENT_SESSION_ID", ""
+        ).strip()
+        or None,
+        "role": role,
+        "depth": depth,
+        "max_iterations": max_iterations,
+        "auto_approve": os.environ.get("HERMES_DELEGATE_AUTO_APPROVE", "").strip()
+        == "1",
+        "enabled_toolsets": _string_list("HERMES_DELEGATE_ENABLED_TOOLSETS"),
+        "disabled_toolsets": _string_list("HERMES_DELEGATE_DISABLED_TOOLSETS"),
+        "prompt": _required_file("HERMES_DELEGATE_PROMPT_FILE"),
+        "system_prompt": _required_file("HERMES_DELEGATE_SYSTEM_PROMPT_FILE"),
+    }
 
 
 def _normalize_toolsets(toolsets: object = None) -> list[str] | None:
@@ -151,6 +253,7 @@ def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] 
             "session_id": result.get("session_id"),
             "completed": result.get("completed"),
             "failed": bool(result.get("failed")) or failure is not None,
+            "partial": bool(result.get("partial")),
             # Billing-audit field: the service tier this run REQUESTED via
             # request_overrides.extra_body (e.g. OpenAI "flex"). None when
             # unset. Lets batch pipelines verify the tier they think they're
@@ -216,10 +319,18 @@ def run_oneshot(
         return 2
     use_config_toolsets = _normalize_toolsets(toolsets) is None
 
-    # Auto-approve any shell / tool approvals.  Non-interactive by
-    # definition — a prompt would hang forever.
-    os.environ["HERMES_YOLO_MODE"] = "1"
-    os.environ["HERMES_ACCEPT_HOOKS"] = "1"
+    # Ordinary oneshot is auto-approved because no user can answer prompts.
+    # Delegated oneshot instead preserves the native subagent approval policy:
+    # deny by default, opt into YOLO only via delegation.subagent_auto_approve.
+    delegate_envelope = _read_delegate_envelope()
+    if delegate_envelope is not None:
+        prompt = delegate_envelope["prompt"]
+    if delegate_envelope is None or delegate_envelope["auto_approve"]:
+        os.environ["HERMES_YOLO_MODE"] = "1"
+        os.environ["HERMES_ACCEPT_HOOKS"] = "1"
+    else:
+        os.environ.pop("HERMES_YOLO_MODE", None)
+        os.environ.pop("HERMES_ACCEPT_HOOKS", None)
 
     # One-shot prints a single final response and exits: there is no later turn
     # for a detached subagent's completion to re-enter, and nothing here drains
@@ -327,6 +438,9 @@ def _run_agent(
     from hermes_cli.tools_config import _get_platform_tools
     from run_agent import AIAgent
 
+    delegate_envelope = _read_delegate_envelope()
+    if delegate_envelope is not None:
+        prompt = delegate_envelope["prompt"]
     cfg = load_config()
 
     # Resolve effective model: explicit arg → env var → config.
@@ -394,6 +508,8 @@ def _run_agent(
     toolsets_list = _normalize_toolsets(toolsets)
     if toolsets_list is None and use_config_toolsets:
         toolsets_list = sorted(_get_platform_tools(cfg, "cli"))
+    if delegate_envelope is not None:
+        toolsets_list = delegate_envelope["enabled_toolsets"]
 
     # Ensure MCP tools are discovered before building the agent.  Oneshot
     # bypasses cli.py's _prepare_agent_startup MCP background path and
@@ -410,6 +526,10 @@ def _run_agent(
     )
 
     session_db = _create_session_db_for_oneshot()
+    if delegate_envelope is not None and session_db is None:
+        raise RuntimeError(
+            "delegated CLI session store is unavailable; refusing an unauditable child run"
+        )
     # The try spans agent construction (not just ``chat``) so the SQLite store
     # opened above is always closed — including when ``AIAgent(...)`` itself
     # raises on a provider/config error. The one-shot exit path hard-exits via
@@ -428,9 +548,36 @@ def _run_agent(
             requested_provider=runtime.get("requested_provider"),
             api_mode=runtime.get("api_mode"),
             model=effective_model,
+            max_iterations=(
+                delegate_envelope["max_iterations"]
+                if delegate_envelope is not None
+                else 90
+            ),
             enabled_toolsets=toolsets_list,
+            disabled_toolsets=(
+                delegate_envelope["disabled_toolsets"]
+                if delegate_envelope is not None
+                else None
+            ),
             quiet_mode=True,
-            platform="cli",
+            ephemeral_system_prompt=(
+                delegate_envelope["system_prompt"]
+                if delegate_envelope is not None
+                else None
+            ),
+            platform="delegate-cli" if delegate_envelope is not None else "cli",
+            session_id=(
+                delegate_envelope["session_id"]
+                if delegate_envelope is not None
+                else None
+            ),
+            parent_session_id=(
+                delegate_envelope["parent_session_id"]
+                if delegate_envelope is not None
+                else None
+            ),
+            skip_context_files=delegate_envelope is not None,
+            skip_memory=delegate_envelope is not None,
             session_db=session_db,
             credential_pool=runtime.get("credential_pool"),
             fallback_model=_fb or None,
@@ -447,6 +594,9 @@ def _run_agent(
             #   - skill secret capture → returns gracefully when no callback set
             clarify_callback=_oneshot_clarify_callback,
         )
+        if delegate_envelope is not None:
+            agent._delegate_role = delegate_envelope["role"]
+            agent._delegate_depth = delegate_envelope["depth"]
 
         # Belt-and-braces: make sure AIAgent doesn't invoke any streaming
         # display callbacks that would bypass our stdout capture.
@@ -455,6 +605,15 @@ def _run_agent(
         agent.tool_gen_callback = None
 
         result = agent.run_conversation(prompt)
+        if delegate_envelope is not None:
+            expected_session_id = delegate_envelope["session_id"]
+            persisted = session_db.get_session(expected_session_id)
+            if not persisted:
+                raise RuntimeError(
+                    "delegated CLI child session was not durably persisted: "
+                    f"{expected_session_id}"
+                )
+            result["session_id"] = expected_session_id
         return (result.get("final_response") or "", result)
     finally:
         # Ordering deliberately mirrors gateway/run.py:_cleanup_agent_resources,

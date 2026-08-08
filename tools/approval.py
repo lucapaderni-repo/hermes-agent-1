@@ -35,6 +35,16 @@ logger = logging.getLogger(__name__)
 # instantly bypass all approval checks — a prompt-injection escalation path.
 _YOLO_MODE_FROZEN: bool = is_truthy_value(os.getenv("HERMES_YOLO_MODE", ""))
 
+
+def _delegated_cli_auto_approval_disabled() -> bool:
+    """Whether an internal CLI-delegation envelope requires default denial.
+
+    The parent sets this before the child interpreter starts. It must override
+    inherited/frozen YOLO for that child, but explicit session or permanent
+    approvals still take precedence below, matching native subagent policy.
+    """
+    return os.getenv("HERMES_DELEGATE_AUTO_APPROVE", "").strip() == "0"
+
 # Per-thread/per-task gateway session identity.
 # Gateway runs agent turns concurrently in executor threads, so reading a
 # process-global env var for session identity is racy. Keep env fallback for
@@ -3199,15 +3209,29 @@ def _run_approval_gate(
         ``{"approved": bool, "message": str|None, ...}`` — shape shared with
         ``check_dangerous_command`` so all callers handle it uniformly.
     """
-    # --yolo bypasses all approval prompts (session- or process-scoped).
-    # Hardline blocks are handled by the caller BEFORE this gate, so yolo
-    # here only skips the recoverable approval layer.
-    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled():
+    delegated_auto_deny = _delegated_cli_auto_approval_disabled()
+    # --yolo bypasses all approval prompts (session- or process-scoped),
+    # except for a delegated CLI child explicitly configured to default-deny.
+    # Hardline blocks are handled by the caller BEFORE this gate, so yolo here
+    # only skips the recoverable approval layer.
+    if (_YOLO_MODE_FROZEN or is_current_session_yolo_enabled()) and not delegated_auto_deny:
         return {"approved": True, "message": None}
 
     session_key = get_current_session_key()
     if is_approved(session_key, pattern_key):
         return {"approved": True, "message": None}
+
+    if delegated_auto_deny:
+        return {
+            "approved": False,
+            "message": (
+                "BLOCKED: delegated CLI child auto-approval is disabled. "
+                "Set delegation.subagent_auto_approve: true to allow "
+                "dangerous commands."
+            ),
+            "pattern_key": pattern_key,
+            "description": description,
+        }
 
     if approval_callback is None:
         try:
@@ -3458,8 +3482,11 @@ def check_dangerous_command(command: str, env_type: str,
         return _user_deny_block_result(deny_pattern)
 
     # --yolo: bypass all approval prompts. Gateway /yolo is session-scoped;
-    # CLI --yolo remains process-scoped via the env var for local use.
-    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled():
+    # CLI --yolo remains process-scoped via the env var for local use. An
+    # explicit default-deny delegated CLI envelope cannot inherit that bypass.
+    if (
+        _YOLO_MODE_FROZEN or is_current_session_yolo_enabled()
+    ) and not _delegated_cli_auto_approval_disabled():
         return {"approved": True, "message": None}
 
     if _command_matches_permanent_allowlist(command):
