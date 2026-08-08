@@ -1,10 +1,11 @@
 """Context-local state for delegate_task child execution.
 
 The parent Hermes process may itself be a Kanban dispatcher worker with
-HERMES_KANBAN_* variables in process env. delegate_task children run inside the
-same Python process, but they are not dispatcher-owned Kanban workers. This
-module lets code paths that resolve tool schemas or spawn subprocesses fail
-closed for delegated children without mutating global os.environ for the parent.
+HERMES_KANBAN_* variables in process env. Native delegate_task children run
+inside the same Python process, but they are not dispatcher-owned Kanban
+workers. This module lets code paths that resolve tool schemas or spawn
+subprocesses fail closed for delegated children without mutating global
+os.environ for the parent.
 
 Cron jobs need the same treatment for the same reason: ``cronjob(action="run")``
 executes ``run_job()`` in-process, so a cron agent fired from inside a Kanban

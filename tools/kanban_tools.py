@@ -85,10 +85,10 @@ def _is_dispatcher_owned_worker() -> bool:
 def _reject_delegated_child_mutation(tool_name: str) -> Optional[str]:
     """Deny Kanban mutations from delegate_task children.
 
-    A delegate_task child runs in the same process as its parent, so stale or
-    inherited HERMES_KANBAN_* env vars are not proof of dispatcher ownership.
-    The child may summarize findings to its parent, but it must not complete,
-    block, heartbeat, comment, create, link, or unblock board tasks directly.
+    A delegate_task child is not the dispatcher-owned Kanban worker, even when
+    it can still observe inherited HERMES_KANBAN_* state. The child may
+    summarize findings to its parent, but it must not complete, block,
+    heartbeat, comment, create, link, or unblock board tasks directly.
     """
     if not _is_delegated_child_context():
         return None

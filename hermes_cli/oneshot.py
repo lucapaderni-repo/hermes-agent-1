@@ -21,8 +21,8 @@ Env var fallbacks (used when the corresponding arg is not passed):
 
 from __future__ import annotations
 
-import logging
 import json
+import logging
 import os
 import sys
 from contextlib import redirect_stderr, redirect_stdout

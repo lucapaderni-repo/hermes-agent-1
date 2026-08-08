@@ -45,6 +45,7 @@ def _delegated_cli_auto_approval_disabled() -> bool:
     """
     return os.getenv("HERMES_DELEGATE_AUTO_APPROVE", "").strip() == "0"
 
+
 # Per-thread/per-task gateway session identity.
 # Gateway runs agent turns concurrently in executor threads, so reading a
 # process-global env var for session identity is racy. Keep env fallback for
@@ -3214,7 +3215,9 @@ def _run_approval_gate(
     # except for a delegated CLI child explicitly configured to default-deny.
     # Hardline blocks are handled by the caller BEFORE this gate, so yolo here
     # only skips the recoverable approval layer.
-    if (_YOLO_MODE_FROZEN or is_current_session_yolo_enabled()) and not delegated_auto_deny:
+    if (
+        _YOLO_MODE_FROZEN or is_current_session_yolo_enabled()
+    ) and not delegated_auto_deny:
         return {"approved": True, "message": None}
 
     session_key = get_current_session_key()
