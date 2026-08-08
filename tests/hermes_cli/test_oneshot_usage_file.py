@@ -54,4 +54,13 @@ class TestWriteUsageFile:
         # Missing result fields serialize as null, not KeyError.
         assert report["estimated_cost_usd"] is None
 
+    def test_partial_status_is_preserved_for_cli_delegation_receipts(self, tmp_path):
+        path = tmp_path / "usage.json"
+        _write_usage_file(str(path), _result(completed=False, partial=True))
+
+        report = json.loads(path.read_text())
+
+        assert report["completed"] is False
+        assert report["partial"] is True
+
 

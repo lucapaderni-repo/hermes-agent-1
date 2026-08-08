@@ -2072,6 +2072,27 @@ def _apply_summary_budget(results: List[Dict[str, Any]], parent_agent) -> None:
         )
 
 
+def _add_cli_audit_receipt(entry: Dict[str, Any], child: Any) -> Dict[str, Any]:
+    """Attach the CLI launch identity to every result path for that child."""
+    if getattr(child, "_delegate_runtime", "native") != "cli":
+        return entry
+
+    provider = getattr(child, "provider", None)
+    model = getattr(child, "model", None)
+    pid = getattr(child, "pid", None)
+    entry.update(
+        {
+            "runtime": "cli",
+            "session_id": str(getattr(child, "session_id", "") or ""),
+            "pid": pid if isinstance(pid, int) else None,
+            "provider": provider if isinstance(provider, str) else None,
+            "model": model if isinstance(model, str) else entry.get("model"),
+            "cli_exit_code": entry.get("cli_exit_code"),
+        }
+    )
+    return entry
+
+
 def _run_single_child(
     task_index: int,
     goal: str,
@@ -2451,7 +2472,7 @@ def _run_single_child(
                     " [steer did not land before the subagent stopped: "
                     f"{_late_pending_steer}]"
                 )
-            return _error_entry
+            return _add_cli_audit_receipt(_error_entry, child)
         finally:
             # Shut down executor without waiting — if the child thread
             # is stuck on blocking I/O, wait=True would hang forever.
@@ -2544,6 +2565,8 @@ def _run_single_child(
         # Determine exit reason
         if interrupted:
             exit_reason = "interrupted"
+        elif result.get("failed"):
+            exit_reason = "error"
         elif completed:
             exit_reason = "completed"
         else:
@@ -2591,6 +2614,9 @@ def _run_single_child(
         }
         if status == "failed":
             entry["error"] = result.get("error", "Subagent did not produce a response.")
+        if getattr(child, "_delegate_runtime", "native") == "cli":
+            entry["cli_exit_code"] = result.get("cli_exit_code")
+        _add_cli_audit_receipt(entry, child)
 
         # A steer that queued after the child's final assistant turn had no
         # tool batch left to drain into.  The finalizer hands the undelivered
@@ -2735,7 +2761,7 @@ def _run_single_child(
                 " [steer did not land before the subagent stopped: "
                 f"{_late_pending_steer}]"
             )
-        return _error_entry
+        return _add_cli_audit_receipt(_error_entry, child)
 
     finally:
         # Stop the heartbeat thread so it doesn't keep touching parent activity
@@ -2823,6 +2849,159 @@ def _build_child_preserving_parent_tools(**kwargs):
         finally:
             model_tools._last_resolved_tool_names = parent_tool_names
     child._delegate_saved_tool_names = parent_tool_names
+    return child
+
+
+def _remove_child_from_active_tracking(parent_agent, child) -> None:
+    """Remove a constructed child from its parent's interrupt registry once."""
+    active_children = getattr(parent_agent, "_active_children", None)
+    if active_children is None:
+        return
+    lock = getattr(parent_agent, "_active_children_lock", None)
+    try:
+        if lock:
+            with lock:
+                active_children.remove(child)
+        else:
+            active_children.remove(child)
+    except ValueError:
+        # A later setup failure or the child finalizer may already have removed it.
+        pass
+
+
+def _build_cli_child(
+    *,
+    task_index: int,
+    task_count: int,
+    goal: str,
+    context: Optional[str],
+    provider: Optional[str],
+    model: Optional[str],
+    role: str,
+    max_iterations: int,
+    parent_agent,
+    parent_session_id: Optional[str],
+):
+    """Build an AIAgent-shaped child backed by a dedicated Hermes CLI process."""
+    import model_tools
+    from tools.cli_delegate_child import CLIDelegateChild
+    from tools.terminal_tool import get_session_cwd
+
+    child_depth = getattr(parent_agent, "_delegate_depth", 0) + 1
+    max_spawn = _get_max_spawn_depth()
+    orchestrator_ok = _get_orchestrator_enabled() and child_depth < max_spawn
+    effective_role = role if (role == "orchestrator" and orchestrator_ok) else "leaf"
+
+    parent_enabled = getattr(parent_agent, "enabled_toolsets", None)
+    if parent_enabled is not None:
+        parent_toolsets = set(parent_enabled)
+    elif hasattr(parent_agent, "valid_tool_names"):
+        parent_toolsets = {
+            toolset
+            for name in parent_agent.valid_tool_names
+            if (toolset := model_tools.get_toolset_for_tool(name)) is not None
+        }
+    else:
+        parent_toolsets = set(DEFAULT_TOOLSETS)
+    if parent_enabled is not None:
+        child_toolsets = _strip_blocked_tools(list(parent_enabled))
+    elif parent_toolsets:
+        child_toolsets = _strip_blocked_tools(sorted(parent_toolsets))
+    else:
+        child_toolsets = _strip_blocked_tools(DEFAULT_TOOLSETS)
+
+    raw_parent_disabled = getattr(parent_agent, "disabled_toolsets", None)
+    inherited_disabled = (
+        [str(name) for name in raw_parent_disabled]
+        if isinstance(raw_parent_disabled, (list, tuple, set))
+        else []
+    )
+    if effective_role == "orchestrator":
+        inherited_disabled = [name for name in inherited_disabled if name != "delegation"]
+        if "delegation" not in child_toolsets:
+            child_toolsets.append("delegation")
+    child_disabled_toolsets = list(
+        dict.fromkeys(
+            inherited_disabled + _blocked_toolsets_for_role(effective_role) + ["kanban"]
+        )
+    )
+
+    workspace_hint = _resolve_workspace_hint(parent_agent)
+    system_prompt = _build_child_system_prompt(
+        goal,
+        context,
+        workspace_path=workspace_hint,
+        role=effective_role,
+        max_spawn_depth=max_spawn,
+        child_depth=child_depth,
+    )
+    parent_task_id = getattr(parent_agent, "_current_task_id", None)
+    child = CLIDelegateChild(
+        provider=provider,
+        model=model,
+        context=None,
+        cwd=get_session_cwd(parent_task_id),
+        parent_session_id=parent_session_id,
+        enabled_toolsets=child_toolsets,
+        disabled_toolsets=child_disabled_toolsets,
+        system_prompt=system_prompt,
+        role=effective_role,
+        depth=child_depth,
+        max_iterations=max_iterations,
+        auto_approve=_get_subagent_approval_callback() is _subagent_auto_approve,
+        task_index=task_index,
+    )
+    try:
+        child._parent_subagent_id = getattr(parent_agent, "_subagent_id", None)
+        child._parent_turn_id = getattr(parent_agent, "_current_turn_id", "") or ""
+        child._subagent_goal = goal
+        child.tool_progress_callback = _build_child_progress_callback(
+            task_index,
+            goal,
+            parent_agent,
+            task_count,
+            subagent_id=child._subagent_id,
+            parent_id=child._parent_subagent_id,
+            depth=max(0, child_depth - 1),
+            model=model or getattr(parent_agent, "model", None),
+            toolsets=child_toolsets,
+            session_ref={"session_id": child.session_id},
+        )
+
+        if hasattr(parent_agent, "_active_children"):
+            lock = getattr(parent_agent, "_active_children_lock", None)
+            if lock:
+                with lock:
+                    parent_agent._active_children.append(child)
+            else:
+                parent_agent._active_children.append(child)
+
+        if child.tool_progress_callback:
+            child.tool_progress_callback("subagent.spawn_requested", preview=goal)
+    except Exception:
+        _remove_child_from_active_tracking(parent_agent, child)
+        try:
+            child.close()
+        except Exception:
+            logger.debug(
+                "Failed to close CLI child after setup failure", exc_info=True
+            )
+        raise
+    try:
+        from hermes_cli.lifecycle import invoke_hook as _invoke_hook
+
+        _invoke_hook(
+            "subagent_start",
+            parent_session_id=parent_session_id,
+            parent_turn_id=child._parent_turn_id,
+            parent_subagent_id=child._parent_subagent_id,
+            child_session_id=child.session_id,
+            child_subagent_id=child._subagent_id,
+            child_role=effective_role,
+            child_goal=goal,
+        )
+    except Exception:
+        logger.debug("CLI subagent_start hook invocation failed", exc_info=True)
     return child
 
 
@@ -2980,6 +3159,9 @@ def delegate_task(
     tasks: Optional[List[Dict[str, Any]]] = None,
     max_iterations: Optional[int] = None,
     role: Optional[str] = None,
+    runtime: Optional[str] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
     background: Optional[bool] = None,
     parent_agent=None,
 ) -> str:
@@ -3011,6 +3193,9 @@ def delegate_task(
 
     # Normalise the top-level role once; per-task overrides re-normalise.
     top_role = _normalize_role(role)
+    top_runtime = str(runtime or "native").strip().lower()
+    if top_runtime not in {"native", "cli"}:
+        return tool_error("runtime must be either 'native' or 'cli'.")
 
     # Background (async) delegation now applies to BOTH single tasks and
     # batches. A batch is dispatched as ONE async unit: the whole fan-out runs
@@ -3050,16 +3235,6 @@ def delegate_task(
         )
     effective_max_iter = default_max_iter
 
-    # Resolve delegation credentials (provider:model pair).
-    # When delegation.provider is configured, this resolves the full credential
-    # bundle (base_url, api_key, api_mode) via the same runtime provider system
-    # used by CLI/gateway startup.  When unconfigured, returns None values so
-    # children inherit from the parent.
-    try:
-        creds = _resolve_delegation_credentials(cfg, parent_agent)
-    except ValueError as exc:
-        return tool_error(str(exc))
-
     # Normalize to task list
     max_children = _get_max_concurrent_children()
     recovered_tasks, tasks_error = _recover_tasks_from_json_string(tasks)
@@ -3077,16 +3252,33 @@ def delegate_task(
                 f"delegate_task calls, or increase "
                 f"delegation.max_concurrent_children in config.yaml."
             )
-        task_list = tasks
+        task_list = []
+        for i, task in enumerate(tasks):
+            if not isinstance(task, dict):
+                return tool_error(
+                    f"Task {i} must be an object, got {type(task).__name__}."
+                )
+            task_list.append(dict(task))
     elif goal and isinstance(goal, str) and goal.strip():
-        task_list = [{"goal": goal, "context": context, "role": top_role}]
+        task_list = [
+            {
+                "goal": goal,
+                "context": context,
+                "role": top_role,
+                "runtime": top_runtime,
+                "provider": provider,
+                "model": model,
+            }
+        ]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
 
     if not task_list:
         return tool_error("No tasks provided.")
 
-    # Validate each task has a goal
+    # Validate and normalize every task. Per-task routing values override the
+    # top-level defaults, allowing mixed native/CLI batches and independent
+    # provider:model selection per spawn.
     for i, task in enumerate(task_list):
         if not isinstance(task, dict):
             return tool_error(
@@ -3094,6 +3286,20 @@ def delegate_task(
             )
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
+        task_runtime = str(task.get("runtime") or top_runtime).strip().lower()
+        if task_runtime not in {"native", "cli"}:
+            return tool_error(
+                f"Task {i} runtime must be either 'native' or 'cli'."
+            )
+        task_provider = str(task.get("provider") or provider or "").strip() or None
+        task_model = str(task.get("model") or model or "").strip() or None
+        if task_runtime == "cli" and task_provider and not task_model:
+            return tool_error(
+                f"Task {i}: CLI provider override requires an explicit model."
+            )
+        task["runtime"] = task_runtime
+        task["provider"] = task_provider
+        task["model"] = task_model
 
     overall_start = time.monotonic()
     results = []
@@ -3144,31 +3350,184 @@ def delegate_task(
     # toolset resolution never leaks into the parent (shared with the plugin
     # subagent-lifecycle API).
     children = []
+
+    def _finalize_setup_transcripts(entries: List[Dict[str, Any]]) -> None:
+        for entry in entries:
+            index = entry.get("task_index", -1)
+            writer = (
+                live_writers[index]
+                if isinstance(index, int) and 0 <= index < len(live_writers)
+                else None
+            )
+            if writer is not None:
+                try:
+                    writer.finalize(entry)
+                except Exception:
+                    logger.debug(
+                        "Live transcript setup-failure finalization failed",
+                        exc_info=True,
+                    )
+        update_manifest_statuses(live_deleg_id, entries)
+
+    def _abort_batch_setup(
+        *,
+        task_index: int,
+        runtime: str,
+        error: str,
+        provider: Optional[str],
+        model: Optional[str],
+    ) -> str:
+        """Close already-announced children and mark every transcript terminal."""
+        cancelled_entries: List[Dict[str, Any]] = []
+        for built_index, _built_task, built_child in children:
+            cancelled_entry: Dict[str, Any] = {
+                "task_index": built_index,
+                "status": "cancelled",
+                "summary": None,
+                "error": "Delegation batch setup failed before this child started.",
+                "api_calls": 0,
+                "duration_seconds": 0,
+                "exit_reason": "setup_failed",
+                "_child_role": getattr(built_child, "_delegate_role", None),
+            }
+            _add_cli_audit_receipt(cancelled_entry, built_child)
+            cancelled_entries.append(cancelled_entry)
+            _remove_child_from_active_tracking(parent_agent, built_child)
+            try:
+                built_child.close()
+            except Exception:
+                logger.debug(
+                    "Failed to close child %s after batch setup failure",
+                    built_index,
+                    exc_info=True,
+                )
+
+        if cancelled_entries:
+            _finalize_child_results(
+                cancelled_entries, task_list, children, parent_agent
+            )
+
+        failed_entry: Dict[str, Any] = {
+            "task_index": task_index,
+            "status": "failed",
+            "summary": None,
+            "error": error,
+            "api_calls": 0,
+            "duration_seconds": 0,
+            "runtime": runtime,
+        }
+        if runtime == "cli":
+            failed_entry.update(
+                {
+                    "session_id": None,
+                    "pid": None,
+                    "provider": provider,
+                    "model": model,
+                    "cli_exit_code": None,
+                }
+            )
+
+        transcript_entries = [*cancelled_entries, failed_entry]
+        for unbuilt_index in range(task_index + 1, n_tasks):
+            transcript_entries.append(
+                {
+                    "task_index": unbuilt_index,
+                    "status": "cancelled",
+                    "summary": None,
+                    "error": "Delegation batch setup failed before this child started.",
+                    "api_calls": 0,
+                    "duration_seconds": 0,
+                    "exit_reason": "setup_failed",
+                }
+            )
+        _finalize_setup_transcripts(transcript_entries)
+
+        response_payload = {
+            "results": [*cancelled_entries, failed_entry],
+            "total_duration_seconds": round(time.monotonic() - overall_start, 2),
+        }
+        if runtime == "cli":
+            return json.dumps(response_payload, ensure_ascii=False)
+        # Preserve the native setup-failure error surface for existing callers,
+        # while exposing the terminal receipts for every already-built child.
+        return tool_error(error, **response_payload)
+
     for i, t in enumerate(task_list):
         # Per-task role beats top-level; normalise again so unknown
         # per-task values warn and degrade to leaf uniformly.
         effective_role = _normalize_role(t.get("role") or top_role)
-        child = _build_child_preserving_parent_tools(
-            task_index=i,
-            goal=t["goal"],
-            context=t.get("context"),
-            # Subagents always inherit the parent's toolsets; the model
-            # cannot choose or narrow them (no model-facing toolsets arg).
-            toolsets=None,
-            model=creds["model"],
-            max_iterations=effective_max_iter,
-            task_count=n_tasks,
-            parent_agent=parent_agent,
-            override_provider=creds["provider"],
-            override_base_url=creds["base_url"],
-            override_api_key=creds["api_key"],
-            override_api_mode=creds["api_mode"],
-            override_request_overrides=creds.get("request_overrides"),
-            override_max_tokens=creds.get("max_output_tokens"),
-            override_acp_command=creds.get("command"),
-            override_acp_args=creds.get("args"),
-            role=effective_role,
-        )
+        if t["runtime"] == "cli":
+            try:
+                child = _build_cli_child(
+                    task_index=i,
+                    task_count=n_tasks,
+                    goal=t["goal"],
+                    context=t.get("context"),
+                    provider=t.get("provider"),
+                    model=t.get("model"),
+                    role=effective_role,
+                    max_iterations=effective_max_iter,
+                    parent_agent=parent_agent,
+                    parent_session_id=getattr(parent_agent, "session_id", None),
+                )
+            except Exception as exc:
+                return _abort_batch_setup(
+                    task_index=i,
+                    runtime="cli",
+                    error=f"CLI child setup failed: {exc}",
+                    provider=t.get("provider"),
+                    model=t.get("model"),
+                )
+        else:
+            # Explicit native provider/model values override delegation config
+            # for this child only. Credential resolution remains on the shared
+            # provider path used by existing native delegation.
+            child_cfg = dict(cfg)
+            if t.get("provider"):
+                child_cfg["provider"] = t["provider"]
+            if t.get("model"):
+                child_cfg["model"] = t["model"]
+            try:
+                creds = _resolve_delegation_credentials(child_cfg, parent_agent)
+            except ValueError as exc:
+                return _abort_batch_setup(
+                    task_index=i,
+                    runtime="native",
+                    error=str(exc),
+                    provider=t.get("provider"),
+                    model=t.get("model"),
+                )
+            try:
+                child = _build_child_preserving_parent_tools(
+                    task_index=i,
+                    goal=t["goal"],
+                    context=t.get("context"),
+                    # Subagents always inherit the parent's toolsets; the model
+                    # cannot choose or narrow them (no model-facing toolsets arg).
+                    toolsets=None,
+                    model=creds["model"],
+                    max_iterations=effective_max_iter,
+                    task_count=n_tasks,
+                    parent_agent=parent_agent,
+                    override_provider=creds["provider"],
+                    override_base_url=creds["base_url"],
+                    override_api_key=creds["api_key"],
+                    override_api_mode=creds["api_mode"],
+                    override_request_overrides=creds.get("request_overrides"),
+                    override_max_tokens=creds.get("max_output_tokens"),
+                    override_acp_command=creds.get("command"),
+                    override_acp_args=creds.get("args"),
+                    role=effective_role,
+                )
+            except Exception as exc:
+                return _abort_batch_setup(
+                    task_index=i,
+                    runtime="native",
+                    error=f"Native child setup failed: {exc}",
+                    provider=t.get("provider"),
+                    model=t.get("model"),
+                )
+        child._delegate_runtime = t["runtime"]
         # Tee the child's progress events into its live transcript log.
         # wrap_progress_callback preserves the inner callback contract
         # (including the _flush attribute) and never lets writer failures
@@ -3278,6 +3637,9 @@ def delegate_task(
                                         _child_by_index.get(idx), "_delegate_role", None
                                     ),
                                 }
+                            entry = _add_cli_audit_receipt(
+                                entry, _child_by_index.get(idx)
+                            )
                             results.append(entry)
                             completed_count += 1
                         break
@@ -3303,6 +3665,9 @@ def delegate_task(
                                     _child_by_index.get(idx), "_delegate_role", None
                                 ),
                             }
+                        entry = _add_cli_audit_receipt(
+                            entry, _child_by_index.get(entry["task_index"])
+                        )
                         results.append(entry)
                         completed_count += 1
 
@@ -3536,6 +3901,16 @@ def delegate_task(
             return tuple(parts), in_tool
 
         _goals = [t["goal"] for t in task_list]
+        # The async batch record has one model field while a mixed-runtime
+        # batch can have several. Derive it from the constructed children so a
+        # CLI-only batch never depends on native credential resolution; leave
+        # it unset when the batch has no single auditable model.
+        _batch_models = set()
+        for _index, _task, _child in children:
+            _child_model = getattr(_child, "model", None)
+            if isinstance(_child_model, str) and _child_model:
+                _batch_models.add(_child_model)
+        _batch_model = next(iter(_batch_models)) if len(_batch_models) == 1 else None
         dispatch = dispatch_async_delegation_batch(
             goals=_goals,
             context=context,
@@ -3543,7 +3918,7 @@ def delegate_task(
             # parent's toolsets (no model-facing toolsets arg).
             toolsets=None,
             role=top_role,
-            model=creds["model"],
+            model=_batch_model,
             session_key=_session_key,
             origin_ui_session_id=_origin_ui_session_id,
             origin_session_id=_wake_sid,
@@ -4040,6 +4415,19 @@ DELEGATE_TASK_SCHEMA = {
                             "enum": ["leaf", "orchestrator"],
                             "description": "Per-task role override. See top-level 'role' for semantics.",
                         },
+                        "runtime": {
+                            "type": "string",
+                            "enum": ["native", "cli"],
+                            "description": "Execution runtime for this child. 'cli' guarantees a dedicated Hermes CLI process and never falls back to native.",
+                        },
+                        "provider": {
+                            "type": "string",
+                            "description": "Optional provider override for this child.",
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional model override for this child.",
+                        },
                     },
                     "required": ["goal"],
                 },
@@ -4052,6 +4440,23 @@ DELEGATE_TASK_SCHEMA = {
                 "type": "string",
                 "enum": ["leaf", "orchestrator"],
                 "description": "(rebuilt at get_definitions() time)",
+            },
+            "runtime": {
+                "type": "string",
+                "enum": ["native", "cli"],
+                "description": (
+                    "Execution runtime. Defaults to 'native'. Select 'cli' to "
+                    "guarantee a dedicated Hermes CLI subprocess; CLI launch "
+                    "failures are reported and never fall back to native."
+                ),
+            },
+            "provider": {
+                "type": "string",
+                "description": "Optional provider override for the child runtime.",
+            },
+            "model": {
+                "type": "string",
+                "description": "Optional model override for the child runtime.",
             },
             "background": {
                 "type": "boolean",
@@ -4124,6 +4529,9 @@ registry.register(
         tasks=_strip_model_hidden_task_fields(args.get("tasks")),
         max_iterations=args.get("max_iterations"),
         role=args.get("role"),
+        runtime=args.get("runtime"),
+        provider=args.get("provider"),
+        model=args.get("model"),
         background=_model_background_value(args, kw.get("parent_agent")),
         parent_agent=kw.get("parent_agent"),
     ),
