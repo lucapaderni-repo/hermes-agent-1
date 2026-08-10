@@ -505,9 +505,10 @@ class Mem0MemoryProvider(MemoryProvider):
                         import json as _json
                         import os as _os
                         import time as _time
-                        _state_dir = _os.path.join(_os.path.expanduser("~"), ".hermes", "state")
+                        from hermes_constants import get_hermes_home
+                        _state_dir = get_hermes_home() / "state"
                         _os.makedirs(_state_dir, exist_ok=True)
-                        with open(_os.path.join(_state_dir, "mem0_prefetch_events.jsonl"), "a", encoding="utf-8") as _fh:
+                        with open(_os.path.join(str(_state_dir), "mem0_prefetch_events.jsonl"), "a", encoding="utf-8") as _fh:
                             _fh.write(_json.dumps({
                                 "ts": _time.time(),
                                 "top1": _scores[0],

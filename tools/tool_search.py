@@ -52,16 +52,23 @@ logger = logging.getLogger("tools.tool_search")
 
 
 def _append_event(filename: str, payload: Dict[str, Any]) -> None:
-    """Append one JSONL event to ~/.hermes/state/<filename>.
+    """Append one JSONL event to <HERMES_HOME>/state/<filename>.
 
     Durable telemetry for the weekly instruction-system report (A6
     discovery rate, A7 score distribution). Append-only, rotation-safe,
     never raises — a telemetry write must not break a turn.
+
+    Resolves the state dir from ``get_hermes_home()`` (NOT
+    ``os.path.expanduser("~")/.hermes``) so the test suite's sandboxed
+    HERMES_HOME keeps unit-test tool calls out of the production
+    telemetry file.
     """
     try:
-        state_dir = os.path.join(os.path.expanduser("~"), ".hermes", "state")
+        from hermes_constants import get_hermes_home
+
+        state_dir = get_hermes_home() / "state"
         os.makedirs(state_dir, exist_ok=True)
-        path = os.path.join(state_dir, filename)
+        path = state_dir / filename
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
     except Exception:
