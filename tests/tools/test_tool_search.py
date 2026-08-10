@@ -265,6 +265,31 @@ class TestBridgeDispatch:
         result = dispatch_tool_search({}, current_tool_defs=[])
         assert "error" in json.loads(result)
 
+    def test_telemetry_lands_in_hermes_home_not_home(self, monkeypatch, tmp_path):
+        """A6 regression: tool_search telemetry must be sandboxed by
+        HERMES_HOME, never written to ~/.hermes/state (which the test
+        suite's HOME would otherwise pollute with unit-test probes)."""
+        from tools.tool_search import dispatch_tool_search
+        from tools.registry import registry
+
+        sandbox_home = tmp_path / "sandbox"
+        monkeypatch.setenv("HERMES_HOME", str(sandbox_home))
+        name = "probe_discovery_tool"
+        registry.register(
+            name=name,
+            handler=lambda args, **kwargs: "{}",
+            schema=_td(name, "A deferred capability used only for the discovery probe.")["function"],
+            toolset="mcp-probe",
+        )
+        dispatch_tool_search(
+            {"query": "probe discovery tool", "limit": 5},
+            current_tool_defs=[_td(name, "deferred")],
+        )
+        event_file = sandbox_home / "state" / "tool_search_events.jsonl"
+        assert event_file.exists(), "telemetry should be written under sandboxed HERMES_HOME"
+        body = event_file.read_text(encoding="utf-8")
+        assert "probe_discovery_tool" in body
+
     def test_empty_search_keeps_connected_sources_discoverable(self):
         from tools.registry import registry
         from tools.tool_search import dispatch_tool_search

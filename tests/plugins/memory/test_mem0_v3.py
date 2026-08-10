@@ -276,6 +276,21 @@ class TestMem0Prefetch:
         assert "## Mem0 Memory" in result
         assert "user prefers dark mode" in result
 
+    def test_prefetch_telemetry_lands_in_hermes_home_not_home(self, monkeypatch, tmp_path):
+        """A7 regression: prefetch score telemetry must be sandboxed by
+        HERMES_HOME, never written to ~/.hermes/state (unit-test prefetch
+        calls would otherwise pollute the production event file)."""
+        sandbox_home = tmp_path / "sandbox"
+        monkeypatch.setenv("HERMES_HOME", str(sandbox_home))
+        backend = FakeBackend(search_results=[
+            {"id": "m1", "memory": "user prefers dark mode", "score": 0.9},
+        ])
+        provider = self._make_provider(backend)
+        provider.prefetch("what theme do I like?")
+        event_file = sandbox_home / "state" / "mem0_prefetch_events.jsonl"
+        assert event_file.exists(), "prefetch telemetry should be written under sandboxed HERMES_HOME"
+        assert "0.9" in event_file.read_text(encoding="utf-8")
+
 
     def test_on_turn_start_queues_current_query(self):
         backend = FakeBackend(search_results=[{"id": "m1", "memory": "lives in Berlin"}])
